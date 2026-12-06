@@ -60,7 +60,7 @@
   // startVendorAdd 根据供应商能力决定「添加账号」的动作。
   //
   // 支持登录的供应商（Cline / WorkBuddy / Qoder）→ 发起设备授权；
-  // 纯 API key 的供应商（OpenCode ZEN）→ 展开 API Key 输入框，保存后直写凭证文件。
+  // 纯 API key 的供应商（Cline / ZCode 等）→ 展开 API Key 输入框，保存后直写凭证文件。
   function startVendorAdd(vendor) {
     var loginBox = document.getElementById("loginBox");
     var apiKeyBox = document.getElementById("apiKeyBox");
@@ -95,6 +95,7 @@
     currentApiKeyVendor = vendor;
     if (apiKeyBox) {
       apiKeyBox.hidden = false;
+      revealPanel(apiKeyBox);
       document.getElementById("apiKeyTitle").textContent = t("添加 ") + providerName(vendor.name) + t(" 账号");
       document.getElementById("apiKeyHint").textContent = t("请输入从官网申请的 API Key，保存后插件将自动在 auth 目录创建凭证文件。");
       document.getElementById("inputApiKey").value = "";
@@ -129,6 +130,7 @@
     currentApiKeyVendor = vendor;
     if (!apiKeyBox) return;
     apiKeyBox.hidden = false;
+    revealPanel(apiKeyBox);
     var titleEl = document.getElementById("apiKeyTitle");
     var hintEl = document.getElementById("apiKeyHint");
     var inputEl = document.getElementById("inputApiKey");
@@ -190,6 +192,7 @@
     var apiKeyBox = document.getElementById("apiKeyBox");
     if (!apiKeyBox) return;
     apiKeyBox.hidden = false;
+    revealPanel(apiKeyBox);
     // 复用同一个卡片：先把搭子专用的按钮条清空，避免串味。
     var pasteActions = document.getElementById("apiKeyActions");
     if (pasteActions) pasteActions.textContent = "";

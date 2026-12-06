@@ -1,8 +1,57 @@
 <script>
 (function () {
   "use strict";
-  var language = "zh-CN";
-  try { if (localStorage.getItem("freetier-console-language") === "en") language = "en"; } catch (e) {}
+  // 语言只跟随 CPA 面板，不提供本页开关。
+  //
+  // CPA 把界面语言存在自己的 i18n 状态里，切换时会写 <html lang>（实测
+  // management.html 里 documentElement.lang=t）。面板把插件页放在同源 iframe
+  // 里加载，所以直接读父文档的 lang 就是面板当前语言——localStorage 里那个
+  // cli-proxy-language 只有读没有写，靠它拿不到用户的选择。
+  // 顶层打开（没有父文档）时退到 localStorage / 浏览器语言。
+  // 插件只有中英两套文案，非中文一律落到英文。
+  function parentLanguage() {
+    try {
+      var parent = window.parent;
+      if (!parent || parent === window) return "";
+      var doc = parent.document;
+      if (!doc || !doc.documentElement) return "";
+      return String(doc.documentElement.lang || "");
+    } catch (e) {
+      return "";
+    }
+  }
+  function storedLanguage() {
+    try {
+      // 旧版本把本页的选择存在这个键里，现在没有开关了，顺手清掉，
+      // 免得被下面的扫描当成面板语言。
+      localStorage.removeItem("freetier-console-language");
+      var direct = localStorage.getItem("cli-proxy-language");
+      if (direct) return String(direct);
+    } catch (e) {}
+    var tag = /^(zh|en|ru|vi|ko|tr)([-_]|$)/i;
+    try {
+      for (var i = 0; i < localStorage.length; i++) {
+        var key = localStorage.key(i);
+        if (!key || key.indexOf("freetier") === 0) continue;
+        if (!/lang|locale|i18n/i.test(key)) continue;
+        var value = localStorage.getItem(key) || "";
+        if (tag.test(value.trim())) return value.trim();
+        var match = /"language"\s*:\s*"([a-zA-Z-]{2,8})"/.exec(value);
+        if (match) return match[1];
+      }
+    } catch (e) {}
+    return "";
+  }
+  function detectLanguage() {
+    var value = parentLanguage() || storedLanguage();
+    if (!value) {
+      try { value = (navigator.languages && navigator.languages[0]) || navigator.language || ""; } catch (e) {}
+    }
+    value = String(value).toLowerCase();
+    if (!value) return "zh-CN";
+    return value.indexOf("zh") === 0 ? "zh-CN" : "en";
+  }
+  var language = detectLanguage();
   var translations = {
     "WorkBuddy / Qoder 账号、额度、模型与任务管理 · 本地零凭证存储": "WorkBuddy / Qoder accounts, quotas, models and tasks · No local credential storage",
     "管理密钥": "Management key", "填入 CPA 管理密钥（remote-management.secret-key）": "Enter CPA management key (remote-management.secret-key)",
@@ -23,26 +72,29 @@
     "密钥刚验证失败，请稍候几秒再试（CPA 按 IP 统计失败次数，不能连续重试）。": "Key verification just failed. Wait a few seconds before retrying; CPA counts failures by IP.", "请先填入管理密钥": "Enter the management key first", "管理密钥只能包含可见 ASCII 字符": "The management key must contain only visible ASCII characters", "正在验证密钥…": "Verifying key…", "密钥无效，请重新输入（面板勾选「记住密码」可免输）": "Invalid key; enter it again (or enable Remember password in the panel)", "密钥验证失败：请求未能通过 CPA 鉴权。": "Key verification failed: CPA rejected the request.", "已使用手动填入的密钥": "Using the manually entered key", "添加 ": "Add ", " 账号": " account", "请输入从官网申请的 API Key，保存后插件将自动在 auth 目录创建凭证文件。": "Enter an API key from the provider. Saving creates a credential file in the auth directory.", "粘贴 ": "Paste ", " 凭证": " credentials", "粘贴 AutoClaw 国际版凭证 JSON（含访问令牌与刷新令牌，可从 AutoClaw 桌面端登录态文件或 Agent2API 获取）。": "Paste AutoClaw Global credential JSON (access and refresh tokens from the desktop session file or Agent2API). ", "保存后插件会自动续期。": "The plugin renews it automatically after saving.",
     " 账号（网页登录）": " account (web login)", "先选择登录方式；点按钮后会弹出阿里云人机验证（官方要求的风控步骤）。": "Choose a login method. Alibaba Cloud verification will appear when you click the button.", "使用 ": "Sign in with ", " 登录": "", "粘贴凭证": "Paste credentials", "正在准备人机验证…": "Preparing verification…", "获取风控验证配置失败": "Failed to get verification configuration", "上游没有开启网页登录，请改用「粘贴凭证」": "Web login is not enabled by the provider; use Paste credentials", "上游返回的风控配置不完整，请稍后重试": "The provider returned incomplete verification configuration; retry later", "请在弹出的滑块中完成验证（官方要求的风控步骤）。": "Complete the slider verification in the popup.", "登录失败：": "Login failed: ", "人机验证通过，正在获取授权链接…": "Verification passed; fetching authorization link…", "获取授权链接失败": "Failed to get authorization link", "上游没有返回授权链接，请重试": "The provider did not return an authorization link; retry", "登录完成后浏览器会停在 ": "After login the browser will stop at ", "http://localhost/ 的回调地址": "the http://localhost/ callback address", "。远程 / Docker 部署下这个地址打不开是正常的，把地址栏里的整条链接复制后粘贴到下面提交。": ". For remote / Docker deployments this address may not open; copy the full URL from the address bar and submit it below.", "请打开下面的链接完成 ": "Open the link below to complete ", " 登录。": " login.", "获取授权链接失败：": "Failed to get authorization link: ", "验证码组件初始化超时，请重试": "Captcha initialization timed out; retry", "验证码组件不可用，请重试": "Captcha is unavailable; retry", "验证码等待超时，请重新点击登录再试一次": "Captcha timed out; click login to retry", " 账号（手机验证码登录）": " account (SMS login)", "正在获取授权链接…": "Getting authorization link…", "上游只认本机回调地址 ": "The provider requires the local callback address ", "。与插件同一台机器时直接点「打开链接」即可；远程 / Docker 部署时浏览器会停在该地址上，": ". On the plugin host, click Open link. For remote / Docker deployments the browser will stop at that address; ", "把地址栏里的整条链接复制后粘贴到下面提交。": "copy the full URL from the address bar and submit it below.", "响应缺少 url": "Response missing URL", "请打开下面的链接完成授权，页面会自动检测结果。": "Open the link below to authorize; this page will detect the result.", "授权超时，请重新发起登录。": "Authorization timed out; start login again.", "授权成功，账号已写入 CPA。": "Authorization succeeded; the account was saved to CPA.", "账号添加成功，正在查询该账号额度…": "Account added; checking its quota…", "授权失败：": "Authorization failed: ", "未知原因": "Unknown reason", "等待授权中…（已等待 ": "Waiting for authorization… (elapsed ", " 秒）": " seconds)", "轮询失败：": "Polling failed: ", "链接已复制。": "Link copied.", "复制失败，请手动选中复制。": "Copy failed; select and copy the link manually.", "登录会话已结束，请重新发起登录后再粘贴。": "Login session ended; start login again before pasting.", "请先粘贴浏览器地址栏里的整条链接。": "Paste the full URL from the browser address bar first.", "提交中…": "Submitting…", "解析成功，正在写入账号…": "Callback parsed; saving account…", "回调链接暂时无法完成登录，请重新发起登录后重试。": "The callback could not complete login; start login again and retry.", "提交失败：": "Submission failed: ", "请先重新打开添加面板。": "Reopen the add account panel first.", "请先填写手机号。": "Enter a phone number first.", "发送中…": "Sending…", "正在发送验证码…": "Sending verification code…", "验证码已发送。": "Verification code sent.", "发送失败，请稍后重试。": "Sending failed; retry later.", "发送失败：": "Sending failed: ", "请填写手机号与短信验证码。": "Enter the phone number and SMS code.", "登录中…": "Signing in…", "正在验证并添加账号…": "Verifying and adding account…", "账号添加成功": "Account added", "登录失败，请检查验证码后重试。": "Login failed; check the code and retry.", "API Key 不能为空": "API key is required", "保存中…": "Saving…", "保存失败": "Save failed",
     "正在发起 ": "Starting token renewal for ", "全账号": "all accounts", " 的 Token 续期刷新，请稍候…": "; please wait…", "Token 续期失败：": "Token renewal failed: ", "上游拒绝": "Provider rejected the request", "Token 续期部分成功：": "Token renewal partially succeeded: ", " 成功，": " succeeded, ", " 失败": " failed", "全账号 Token 续期成功": "Token renewal succeeded for all accounts", "Token 续期请求失败：": "Token renewal request failed: ",
-    "必显列，不可取消勾选": "Required column; cannot be hidden", "签到 / 福利领取已在后台开始，请稍候…": "Check-in / benefit claim started in the background…", "当前没有需要签到的账号": "No accounts need check-in", "已完成": "Completed", "另 ": "Another ", " 条结果请查看签到历史": " results are available in check-in history", "签到 / 福利领取完成：": "Check-in / benefit claim complete: ", " 成功": " succeeded", " 个未完成": " incomplete", " 个失败": " failed", "签到失败：": "Check-in failed: ", "一键任务已提交（": "Tasks submitted (", "全部渠道的全部账号": "all accounts across all providers", "），正在执行…": "); running…", "一键任务启动失败：": "Failed to start tasks: ", "一键任务进行中：": "Tasks running: ", " 个账号已处理…": " accounts processed…", "读取一键任务进度失败：": "Failed to read task progress: ", "一键任务已结束，但没有返回结果": "Tasks finished without a result", "一键任务被中断：": "Tasks interrupted: ", "未完成": "Incomplete", "没有可执行的账号": "No eligible accounts", "未执行": "Skipped", "（另 ": " (another ", " 项失败）": " failed)", "当前没有可领取的内容": "Nothing available to claim", " 个账号：成功 ": " accounts: succeeded ", " · 未执行 ": " · skipped ", " · 失败 ": " · failed ", "；另 ": "; another ", " 个见账号列表": " in the account list", "设置已保存并生效": "Settings saved and applied", "正在验证手动填入的密钥…": "Verifying the manually entered key…", "已自动复用 CPA 管理面板的密钥": "Using the saved CPA panel key", "未检测到面板保存的管理密钥": "No saved panel management key found", "未检测到可用的管理密钥：可在面板退出后用「记住密码」重新登录一次，或在此填入": "No usable management key found. Sign in to the panel with Remember password or enter it here."
+    "必显列，不可取消勾选": "Required column; cannot be hidden", "签到 / 福利领取已在后台开始，请稍候…": "Check-in / benefit claim started in the background…", "当前没有需要签到的账号": "No accounts need check-in", "已完成": "Completed", "另 ": "Another ", " 条结果请查看签到历史": " results are available in check-in history", "签到 / 福利领取完成：": "Check-in / benefit claim complete: ", " 成功": " succeeded", " 个未完成": " incomplete", " 个失败": " failed", "签到失败：": "Check-in failed: ", "一键任务已提交（": "Tasks submitted (", "全部渠道的全部账号": "all accounts across all providers", "），正在执行…": "); running…", "一键任务启动失败：": "Failed to start tasks: ", "一键任务进行中：": "Tasks running: ", " 个账号已处理…": " accounts processed…", "读取一键任务进度失败：": "Failed to read task progress: ", "一键任务已结束，但没有返回结果": "Tasks finished without a result", "一键任务被中断：": "Tasks interrupted: ", "未完成": "Incomplete", "没有可执行的账号": "No eligible accounts", "未执行": "Skipped", "（另 ": " (another ", " 项失败）": " failed)", "当前没有可领取的内容": "Nothing available to claim", " 个账号：成功 ": " accounts: succeeded ", " · 未执行 ": " · skipped ", " · 失败 ": " · failed ", "；另 ": "; another ", " 个见账号列表": " in the account list", "设置已保存并生效": "Settings saved and applied", "正在验证手动填入的密钥…": "Verifying the manually entered key…", "已自动复用 CPA 管理面板的密钥": "Using the saved CPA panel key", "未检测到面板保存的管理密钥": "No saved panel management key found", "未检测到可用的管理密钥：可在面板退出后用「记住密码」重新登录一次，或在此填入": "No usable management key found. Sign in to the panel with Remember password or enter it here.",
+    "全部": "All", "（": "(", "）": ")", "，": ", ", "该渠道下没有匹配的账号。": "No accounts in this provider match.", "选择账号": "Select account", "选择模型": "Select model",
   };
   function t(text) { return language === "en" && Object.prototype.hasOwnProperty.call(translations, text) ? translations[text] : text; }
-  var languageSelect = document.getElementById("language");
-  languageSelect.value = language;
-  languageSelect.addEventListener("change", function () {
-    try { localStorage.setItem("freetier-console-language", this.value); } catch (e) { this.value = language; return; }
-    location.reload();
-  });
   if (language === "en") {
     document.documentElement.lang = "en";
     var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
     while (walker.nextNode()) {
       var node = walker.currentNode;
-      if (node.parentElement.tagName === "SCRIPT" || node.parentElement.closest("#language")) continue;
+      if (!node.parentElement || node.parentElement.tagName === "SCRIPT") continue;
       node.nodeValue = node.nodeValue.replace(/\S(?:[\s\S]*\S)?/, function (text) { return t(text); });
     }
     document.querySelectorAll("[placeholder], [title]").forEach(function (node) {
       ["placeholder", "title"].forEach(function (attr) { if (node.hasAttribute(attr)) node.setAttribute(attr, t(node.getAttribute(attr))); });
     });
+  }
+  // 面板里换了语言，父文档的 <html lang> 会变；本页轮询跟随并整页刷新。
+  // 只在 iframe 里做，顶层打开没有可跟随的对象。
+  if (window.parent && window.parent !== window) {
+    var followedLanguage = language;
+    setInterval(function () {
+      if (detectLanguage() !== followedLanguage) location.reload();
+    }, 2000);
   }
   var BASE = "__BASE__";
   // MGMT 是**本插件**的管理接口前缀。
@@ -196,6 +248,16 @@
   }
 
   var bannerTimer = null;
+
+  // revealPanel 把刚展开的面板滚进视野。
+  //
+  // 「完成授权 / 手机验证码 / API Key」三块面板都嵌在账号卡里、位于工具栏
+  // 之下：手机上点完「添加账号」再选供应商，面板往往落在屏幕外，看起来
+  // 像点了没反应。block:"nearest" 只在看不见时才滚，已经在视野里就不动。
+  function revealPanel(el) {
+    if (!el || el.hidden || typeof el.scrollIntoView !== "function") return;
+    el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
 
   function banner(kind, text, duration) {
     if (bannerTimer) { clearTimeout(bannerTimer); bannerTimer = null; }
@@ -362,6 +424,31 @@
   function pill(text, kind) {
     return el("span", text, "pill" + (kind ? " " + kind : ""));
   }
+
+  // syncScrollHints 只在表格真的溢出时才显示「左右滑动」提示：
+  // 常驻一句提示是噪音，完全不提示又会让人以为列被截断了。
+  function syncScrollHints() {
+    [["accounts", "accountsScrollHint"], ["models", "modelsScrollHint"]].forEach(function (pair) {
+      var box = document.getElementById(pair[0]);
+      var hint = document.getElementById(pair[1]);
+      if (!box || !hint) return;
+      hint.classList.toggle("on", box.scrollWidth - box.clientWidth > 4);
+    });
+    syncVendorTabHint();
+  }
+  // 渠道页签在窄屏是一条隐藏了滚动条的横向滚动带：右缘不给任何暗示，后面的
+  // 渠道看起来就像不存在（320px 宽时有一半页签在屏幕外）。溢出时给右缘加渐隐，
+  // 滚到底自动撤掉，否则渐隐会一直压着最后一个页签的边框。
+  function syncVendorTabHint() {
+    var tabs = document.getElementById("vendorTabs");
+    if (!tabs) return;
+    tabs.classList.toggle("more", tabs.scrollWidth - tabs.clientWidth - tabs.scrollLeft > 4);
+  }
+  if (document.getElementById("vendorTabs")) {
+    document.getElementById("vendorTabs").addEventListener("scroll", syncVendorTabHint, { passive: true });
+  }
+  // 窗口变宽/变窄会改变是否溢出，跟着重算（不需要防抖：只是读两次 scrollWidth）。
+  window.addEventListener("resize", syncScrollHints);
 
   // shortReason 把上游错误正文压成一行：额度格只有一列宽，完整原因放 title。
   function shortReason(text) {
@@ -554,6 +641,15 @@
     if (!menu) return;
     menu.hidden = true;
     liftMenuCard(menu, false);
+    syncVendorMenuAria();
+  }
+
+  // syncVendorMenuAria 让「添加账号」按钮的 aria-expanded 跟着菜单状态走：
+  // 读屏与键盘用户靠它判断菜单是开着还是关着。
+  function syncVendorMenuAria() {
+    var menu = document.getElementById("addVendorMenu");
+    var btn = document.getElementById("btnAddAccount");
+    if (menu && btn) btn.setAttribute("aria-expanded", menu.hidden ? "false" : "true");
   }
 
   // toggleVendorMenu 展开/收起供应商下拉。
@@ -566,6 +662,21 @@
     }
     menu.hidden = !menu.hidden;
     liftMenuCard(menu, !menu.hidden);
+    fitVendorMenu(menu);
+    syncVendorMenuAria();
+  }
+
+  // fitVendorMenu 按视口剩余高度收住菜单，保证最后一项滚得到。
+  //
+  // 菜单自身 max-height 是 72vh，但它挂在页面中段的按钮下方：手机上按钮离
+  // 底边常常不到 72vh，菜单底部会被视口切掉，尾部渠道既看不见也点不到。
+  // 展开后按「底边 - 菜单顶边」重算一次，滚动条才会真正落在可视区内。
+  function fitVendorMenu(menu) {
+    if (!menu || menu.hidden) return;
+    var rect = menu.getBoundingClientRect();
+    if (!rect.height) return;
+    var avail = window.innerHeight - rect.top - 12;
+    menu.style.maxHeight = Math.max(160, Math.min(560, avail)) + "px";
   }
 
   // vendorLabel 返回供应商展示名；未知 id 时退回 id 本身。

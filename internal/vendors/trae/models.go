@@ -138,6 +138,20 @@ func catalogEntries(items []catalogItem) (map[string]ResolvedModel, map[string]M
 	return models, metadata
 }
 
+// invalidate 丢弃某个账号的目录缓存，下一次 load 会强制打上游。
+//
+// 控制台「读取模型清单」用它绕开 catalogTTL：上游下架的模型只有重新拉取
+// 才会从清单里消失。
+func (c *catalogCache) invalidate(cred *Credential, cfg Config) {
+	if c == nil || cred == nil {
+		return
+	}
+	key := strings.Join([]string{cfg.VendorID, cred.UID, cfg.Function, cfg.IDEVersionCode}, "|")
+	c.mu.Lock()
+	delete(c.entries, key)
+	c.mu.Unlock()
+}
+
 func (c *catalogCache) load(ctx context.Context, cred *Credential, cfg Config) (catalogEntry, bool) {
 	key := strings.Join([]string{cfg.VendorID, cred.UID, cfg.Function, cfg.IDEVersionCode}, "|")
 	var (

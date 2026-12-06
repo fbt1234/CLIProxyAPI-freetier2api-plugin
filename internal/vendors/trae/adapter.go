@@ -154,6 +154,22 @@ func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, erro
 	return v.modelsToPluginAPI(models), nil
 }
 
+// RefreshModels 实现 core.ModelRefresher：丢弃该账号的目录缓存后重拉。
+//
+// Trae 的目录缓存 TTL 是 10 分钟，活动模型下架后最多要等一个 TTL 才会从
+// 控制台消失；用户显式点「读取模型清单」时必须立刻打上游。
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	cred, okCred := core.ProbeNativeCredential(v.Env, v.ID(), func(c *core.Credential) (*Credential, bool) {
+		native, okNative := c.Native.(*Credential)
+		return native, okNative
+	})
+	if !okCred || cred == nil {
+		return nil, fmt.Errorf("trae: 无可用凭证，无法拉取模型目录")
+	}
+	v.catalog.invalidate(cred, v.profile())
+	return v.StaticModels(ctx)
+}
+
 // modelsToPluginAPI 把上游模型条目转成宿主契约类型，顺带记下倍率表。
 //
 // 倍率与清单必须出自同一轮探测：分开取会出现「模型换了一批、倍率还是

@@ -19,11 +19,13 @@
 ## 功能特性
 
 - 复用宿主 Anthropic `/v1/messages`、OpenAI `/v1/chat/completions` 与 OpenAI `/v1/responses` 接口，无需额外部署独立网关
-- 支持 8 大体系共 15 个国内外免费额度供应商实例（AutoClaw 国内/国际与小浣熊已接入），凭证严格按供应商隔离，账号数量不设上限
+- 支持 8 大体系共 14 个国内外免费额度供应商实例（AutoClaw 国内/国际与小浣熊已接入），凭证严格按供应商隔离，账号数量不设上限
 - 模型清单动态探测、自定义模型别名与跨供应商同名模型自动负载均衡/故障转移
 - 内嵌单页 Web 控制台：OAuth 设备授权 / 本地回调粘贴 / API Key 添加账号、账号别名、批量启停删除、额度可视化、签到、模型启停与设置（任务中心与运行日志页已移除，日志统一走宿主官方页）
+- 控制台账号视图按渠道分页（全部 / 各供应商，带账号数），行高压到约 34px，11 个账号一屏看完不用滚动；按钮按语义分组，窄屏排成两列网格，不会被压到比文字还窄
 - 请求体原样透传：不注入、不替换、不追加任何提示词，也不改写 `system` / `tools` / 采样参数
 - 支持每日自动签到、每日自动任务与 Token 自动续期保活（签到记录只保留当天，跨天自动清空）
+- 一键任务遇上游 429 立即收尾：剩余任务记成「已跳过」而不是逐条失败，并给该账号记 10 分钟冷却，冷却期内重跑直接跳过
 - 不在宿主面板注册 OAuth 登录项：插件不出现在 CLIProxyAPI「OAuth 登录」列表里，加账号与登录一律走插件控制台
 - 纯 Go 标准库实现，零第三方运行时依赖
 
@@ -38,7 +40,6 @@
 | `qodercn` | Qoder 国内版 | `cn` | OAuth 设备授权 | `qodercn-*.json` |
 | `qoderglobal` | Qoder 国际版 | `global` | OAuth 设备授权 | `qoderglobal-*.json` |
 | `raccoon` | 小浣熊 | — | API Key | `raccoon-*.json` |
-| `opencodezen` | OpenCode ZEN | `global` | API Key | `opencodezen-*.json` |
 | `cline` | Cline | `global` | WorkOS 设备授权 | `cline-*.json` |
 | `zcodecn` | ZCode 国内版 | `cn` | OAuth CLI 授权（智谱开放平台 bigmodel） | `zcodecn-*.json` |
 | `zcodeglobal` | ZCode 国际版 | `global` | OAuth CLI 授权（z.ai） | `zcodeglobal-*.json` |
@@ -125,6 +126,15 @@ curl http://localhost:8317/v1/messages \
 
 别名按**账号身份**（凭据文件名，即 `state.json` 里的 `account_aliases` 键）记录，与上游昵称、token 无关，因此 token 刷新、重登写回同一凭证文件后别名都不会丢。
 
+### 5. 一键任务与限流
+
+控制台「一键任务」会对勾选的账号依次执行签到、成长任务、活动福利等。几个行为约定：
+
+- **已领过的不再重复报错**：供应商回「已领取 / 已签到 / 无此任务」时按正常状态跳过，不计入失败，也不会出现在结果摘要的详情里。
+- **命中 429 立即收尾**：同一账号的第一个 429 之后不再继续打剩余任务（上游按账号判风控，重试间隔再长也没用），剩余任务记成「上游限流（429），已跳过剩余任务」，摘要里只保留一条真实错误。
+- **账号级冷却**：命中限流后该账号进入 10 分钟冷却（记录在 `state.json` 的 `rate_limited_until`），冷却期内再点一键任务会直接跳过并说明「至 HH:MM」，到期自动恢复，无需手动干预。
+- 结果摘要只列真正需要处理的问题；`已领过 / 已签到 / 无此任务 / 跳过剩余任务` 只计入「未执行」的数量，不占详情行。
+
 ## 配置说明
 
 在宿主 `config.yaml` 的 `plugins.configs.freetier` 下可配置以下常用项（大多数运行期设置可直接在控制台页面调整并即时生效）：
@@ -162,6 +172,7 @@ package main / cgo        C ABI 入口（main.go / cgo.go）
        │    ├─ errors.go            [必备] 上游错误分类与可重试判定
        │    ├─ login.go             [必备] AuthMode + 登录流程 + 续期（只能有一个）
        │    ├─ tasks.go             [可选] 额度/签到/套餐领取/任务/每日奖励/账号资料
+       │    ├─ trials.go            [可选] 试用模型到期裁剪（首次使用起算，本地落盘）
        │    ├─ *_test.go            [按需] 与源码同目录；实况测试用 *_live_test.go
        │    └─ assets/              [按需] go:embed 的内嵌资源
        └─ internal/core            供应商无关契约（Vendor、能力接口、注册表、凭证、错误分类）

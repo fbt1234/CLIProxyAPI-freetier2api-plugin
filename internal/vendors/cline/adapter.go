@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/internal/logger"
@@ -94,10 +95,13 @@ func (v *adapter) Match(fileName, provider string, raw map[string]any) bool {
 func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
 	models, errModels := FetchModels(ctx, v.baseURL)
 	if errModels != nil {
-		// 探测失败退回内置兜底清单：没有模型注册比注册一份可能过时的
-		// 清单更糟（客户端会看不到任何模型）。
-		logger.Debug("cline：拉取模型列表失败，改用内置清单：%v", errModels)
-		models = bundledModels()
+		// 探测失败退回上次成功落盘的快照；凭证失效/限权这类确定结论必须
+		// 原样返回空清单，让宿主淘汰坏凭证。没有快照也返回空，不编造模型。
+		logger.Debug("cline：拉取模型列表失败：%v", errModels)
+		models = nil
+		if !core.IsDefinitiveFailure(errModels) {
+			catalog.Load(catalogVendor, &models)
+		}
 	}
 	return v.modelsToPluginAPI(models), nil
 }
@@ -212,6 +216,33 @@ func (v *adapter) ExecuteStream(ctx context.Context, cred *core.Credential, req 
 	return hostbridge.ForwardRawSSE(resp.Body, sink.Emit)
 }
 
+// Quota 读取 Cline 账号余额与当前套餐。
+//
+// 余额是美元账户余额（上游按美分计价、接口折算成美元），套餐用于展示
+// 「Free / Pro / Teams」之类的档位名。两者都缺时返回空摘要，控制台显示
+// 「-- / --」而不是「查询中…」。
+func (v *adapter) Quota(ctx context.Context, cred *core.Credential) (*pluginapi.QuotaFetchResponse, error) {
+	native, errNative := v.Native(cred)
+	if errNative != nil {
+		return nil, errNative
+	}
+	base := BaseURL(v.baseURL)
+	user, errMe := FetchMe(ctx, base, native)
+	if errMe != nil {
+		return nil, core.ToPluginError(errMe)
+	}
+	balance, errBalance := FetchBalance(ctx, base, native, user.ID)
+	if errBalance != nil {
+		return nil, core.ToPluginError(errBalance)
+	}
+	// 套餐是可选信息：查不到不影响余额展示。
+	plan, errPlan := FetchCurrentPlan(ctx, base, native)
+	if errPlan != nil {
+		plan = nil
+	}
+	return quotaResponse(balance, plan), nil
+}
+
 // ---- 登录与续期 ----
 
 // LoginStart 发起一次 WorkOS 设备码授权。
@@ -297,17 +328,11 @@ func (v *adapter) LoginPoll(ctx context.Context, state string) (*pluginapi.AuthL
 	}, nil
 }
 
-// ConfigFields 声明 cline 专属配置。
-func (v *adapter) ConfigFields() []pluginapi.ConfigField {
-	return []pluginapi.ConfigField{{Name: "cline_base_url", Type: pluginapi.ConfigFieldTypeString, Description: "上游基地址覆盖。"}}
-}
-
 // 编译期断言：适配器实际具备的供应商能力。
 var (
-	_ core.Vendor               = (*adapter)(nil)
-	_ core.AuthModeReporter     = (*adapter)(nil)
-	_ core.Configurable         = (*adapter)(nil)
-	_ core.ConfigFieldsProvider = (*adapter)(nil)
-	_ core.CreditsProvider      = (*adapter)(nil)
-	_ core.LoginProvider        = (*adapter)(nil)
+	_ core.Vendor           = (*adapter)(nil)
+	_ core.AuthModeReporter = (*adapter)(nil)
+	_ core.Configurable     = (*adapter)(nil)
+	_ core.CreditsProvider  = (*adapter)(nil)
+	_ core.LoginProvider    = (*adapter)(nil)
 )

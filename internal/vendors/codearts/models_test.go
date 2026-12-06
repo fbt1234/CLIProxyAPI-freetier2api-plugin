@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 )
@@ -231,12 +232,12 @@ func TestParseBuiltinModelsReadsBuiltinEnvelope(t *testing.T) {
 	if glm.Credits != "0.7x" {
 		t.Fatalf("倍率应取基础档 ratio_display，实际 %q", glm.Credits)
 	}
-	// 内置目录不带上限，由兜底清单补位；输出上限必须夹到上游硬顶。
-	if glm.ContextWindow != 202752 {
-		t.Fatalf("ContextWindow = %d, want 202752", glm.ContextWindow)
+	// 内置目录不带上限：未知留 0，由 core 层按默认值处理，不再查写死的兜底表。
+	if glm.ContextWindow != 0 {
+		t.Fatalf("ContextWindow = %d, want 0（未知）", glm.ContextWindow)
 	}
-	if glm.MaxTokens != maxOutputTokenCap {
-		t.Fatalf("MaxTokens = %d, want %d", glm.MaxTokens, maxOutputTokenCap)
+	if glm.MaxTokens != 0 {
+		t.Fatalf("MaxTokens = %d, want 0（未知）", glm.MaxTokens)
 	}
 	if !glm.SupportsTools {
 		t.Fatal("CodeArts 模型都支持工具调用")
@@ -336,31 +337,19 @@ func TestAdapterModelCredits(t *testing.T) {
 	}
 }
 
-// TestBundledCatalogCarriesNoPricing 锁定兜底清单只存上限与能力。
+// TestModelsFallBackToSnapshot 验证内置目录不可用时用落盘快照兜底。
 //
-// 描述与倍率以上游目录为唯一来源：兜底里再抄一份，上游调价/改名时没有任何
-// 测试能发现它已经过期。回归时会在控制台显示早已作废的倍率。
-func TestBundledCatalogCarriesNoPricing(t *testing.T) {
-	for _, model := range bundledModels() {
-		if model.Credits != "" {
-			t.Fatalf("%s 的兜底清单不应带倍率: %q", model.ID, model.Credits)
-		}
-		if model.Description != "" {
-			t.Fatalf("%s 的兜底清单不应带描述: %q", model.ID, model.Description)
-		}
+// 冷启动（无快照）返回空清单而不是编造模型：写死的 ID 会在上游改名后
+// 变成「选得到、请求必报错」的陷阱。
+func TestModelsFallBackToSnapshot(t *testing.T) {
+	catalog.Configure(t.TempDir())
+	if got := modelsFromCatalog(nil, errors.New("upstream down"), nil); len(got) != 0 {
+		t.Fatalf("冷启动无快照应返回空清单，实际 %+v", got)
 	}
-}
-
-// TestFallbackLimitIndexCoversBundledIDs 验证上限索引与兜底清单同源。
-func TestFallbackLimitIndexCoversBundledIDs(t *testing.T) {
-	for _, model := range bundledModels() {
-		hint, ok := fallbackLimitIndex[strings.ToLower(model.ID)]
-		if !ok {
-			t.Fatalf("%s 不在兜底上限索引里", model.ID)
-		}
-		if hint[0] != model.ContextWindow || hint[1] != model.MaxTokens {
-			t.Fatalf("%s 上限索引 = %v, want [%d %d]", model.ID, hint, model.ContextWindow, model.MaxTokens)
-		}
+	catalog.Save(catalogVendor, []Model{{ID: "GLM-5.2", Name: "GLM-5.2", ContextWindow: 202752}})
+	got := modelsFromCatalog(nil, errors.New("upstream down"), nil)
+	if len(got) != 1 || got[0].ID != "GLM-5.2" {
+		t.Fatalf("快照兜底 = %+v", got)
 	}
 }
 
@@ -399,9 +388,14 @@ func TestCanonicalizeRequestModelResolvesCase(t *testing.T) {
 }
 
 // TestModelsFromCatalogFallsBack 覆盖目录链路的降级：网络失败、非 200（由
-// fetchBuiltinCatalog 折成 error）、坏 JSON、空清单都回落兜底清单，且福利
+// fetchBuiltinCatalog 折成 error）、坏 JSON、空清单都回落落盘快照，且福利
 // 通道模型仍然并入。
 func TestModelsFromCatalogFallsBack(t *testing.T) {
+	catalog.Configure(t.TempDir())
+	catalog.Save(catalogVendor, []Model{
+		{ID: "GLM-5.2", Name: "GLM-5.2", ContextWindow: 202752},
+		{ID: "openpangu-2.0-pro", Name: "OpenPangu-2.0-Pro"},
+	})
 	benefit := []Model{{ID: "snap-chat", Name: "snap-chat", Benefit: true}}
 	fallbacks := []struct {
 		name string
@@ -415,8 +409,8 @@ func TestModelsFromCatalogFallsBack(t *testing.T) {
 	}
 	for _, tc := range fallbacks {
 		models := modelsFromCatalog(tc.body, tc.err, benefit)
-		if len(models) != len(bundledCatalog)+1 {
-			t.Fatalf("%s: models = %d, want %d", tc.name, len(models), len(bundledCatalog)+1)
+		if len(models) != 3 {
+			t.Fatalf("%s: models = %d, want 3", tc.name, len(models))
 		}
 		if models[len(models)-1].ID != "snap-chat" {
 			t.Fatalf("%s: 福利模型未并入: %+v", tc.name, models)
@@ -428,8 +422,10 @@ func TestModelsFromCatalogFallsBack(t *testing.T) {
 	if len(models) != 2 || models[0].ID != "GLM-5.2" || models[1].ID != "snap-chat" {
 		t.Fatalf("models = %+v", models)
 	}
-	if models[0].ContextWindow != 202752 {
-		t.Fatalf("上下文兜底 = %d, want 202752", models[0].ContextWindow)
+	// 内置目录不带上下文/输出上限：未知就留 0，由 core 层按默认值处理，
+	// 不再从写死的表里补数字。
+	if models[0].ContextWindow != 0 {
+		t.Fatalf("上下文应为未知 0，实际 %d", models[0].ContextWindow)
 	}
 }
 

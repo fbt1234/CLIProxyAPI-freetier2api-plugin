@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"freetier2api-plugin/internal/admin"
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/logger"
 	"freetier2api-plugin/internal/state"
@@ -64,6 +65,8 @@ func (a *App) ApplyConfig(cfg pluginConfig) error {
 	}
 	logger.InitHostSink(cfg.LogToHost, hostLogFile, logger.LevelFromName(cfg.HostLogLevel))
 	a.store.Configure(cfg.StateDir)
+	// 模型快照落在同一个状态目录下：上游抖动时用它兜底，代替编译期写死的清单。
+	catalog.Configure(cfg.StateDir)
 	salt, errSalt := a.ensureMachineSalt(cfg)
 	if errSalt != nil {
 		return errSalt
@@ -98,6 +101,7 @@ func saltFilePath(cfg pluginConfig) string {
 
 func (a *App) loadState(cfg pluginConfig) (*pluginState, error) {
 	a.store.Configure(cfg.StateDir)
+	catalog.Configure(cfg.StateDir)
 	loaded, errLoad := a.store.Load()
 	if errLoad != nil {
 		return nil, errLoad

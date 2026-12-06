@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 )
@@ -163,9 +164,14 @@ func TestPrepareReusesWorkspaceCatalog(t *testing.T) {
 	}
 }
 
-// TestModelsForAuthMergesStaticAndWorkspace 验证注册表以内置目录为骨架，
+// TestModelsForAuthMergesStaticAndWorkspace 验证注册表以落盘快照为骨架，
 // 保留 -thinking 入口并补上工作区新增模型。
 func TestModelsForAuthMergesStaticAndWorkspace(t *testing.T) {
+	catalog.Configure(t.TempDir())
+	catalog.Save(catalogVendor, []Model{
+		{ID: "minimax-m3", Name: "MiniMax M3", ContextWindow: 1000000, MaxOutput: 16384, SupportsTools: true, UpstreamModel: "MiniMax-M3"},
+		{ID: "minimax-m3-thinking", Name: "MiniMax M3 Thinking", ContextWindow: 1000000, MaxOutput: 16384, SupportsTools: true, IsReasoning: true, UpstreamModel: "MiniMax-M3"},
+	})
 	base, _ := stubWorkspaceHost(t, http.StatusOK, workspaceConfigBody)
 	v := newInstance(core.Env{}, RegionCN).(*adapter)
 	v.baseURL = base
@@ -180,7 +186,7 @@ func TestModelsForAuthMergesStaticAndWorkspace(t *testing.T) {
 		seen[model.ID]++
 	}
 	for _, want := range []string{
-		"minimax-agent", "minimax-m3-thinking", "minimax-m3.1-flash",
+		"minimax-agent", "minimax-m3", "minimax-m3-thinking", "minimax-m3.1-flash",
 		"minimax-m3.1-flash-thinking", "minimax-m4", "minimax-m4-thinking",
 	} {
 		if seen[want] != 1 {
@@ -203,8 +209,10 @@ func TestModelsForAuthMergesStaticAndWorkspace(t *testing.T) {
 	t.Fatal("minimax-m4 missing from merged catalog")
 }
 
-// TestModelsForAuthFallsBackToStatic 验证上游不可用或凭证不可解析时仍给内置清单。
+// TestModelsForAuthFallsBackToStatic 验证上游不可用或凭证不可解析时回落到
+// 落盘快照；没有快照就只剩协议默认的 Agent 模式，不编造模型。
 func TestModelsForAuthFallsBackToStatic(t *testing.T) {
+	catalog.Configure(t.TempDir())
 	base, _ := stubWorkspaceHost(t, http.StatusInternalServerError, `{}`)
 	v := newInstance(core.Env{}, RegionCN).(*adapter)
 	v.baseURL = base
@@ -214,8 +222,8 @@ func TestModelsForAuthFallsBackToStatic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ModelsForAuth: %v", err)
 	}
-	if !hasModelID(models, "minimax-m3-thinking") {
-		t.Fatalf("static fallback missing thinking entry: %+v", models)
+	if !hasModelID(models, "minimax-agent") {
+		t.Fatalf("static fallback missing agent entry: %+v", models)
 	}
 
 	v2 := newInstance(core.Env{}, RegionCN).(*adapter)

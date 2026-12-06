@@ -3,7 +3,7 @@ package dumate
 // 本文件实现搭子的 chat-completions 转发。
 //
 // 云端网关是标准 OpenAI 协议，请求体基本不用改写，只有两处必须动：
-//   - model：注册名（dumate-deepseekv4-pro）要换成上游路由名（deepseek-v4-pro）；
+//   - model：注册名（deepseek-v41-flash-dm）要换成上游路由名（deepseek-v41-flash）；
 //   - stream_options.include_usage：云端不默认回 usage 帧，漏了它客户端拿不到
 //     用量（桌面链路默认给，这是网页链路唯一的协议差异）。
 //

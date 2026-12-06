@@ -3,11 +3,14 @@ package dumate
 // 本文件实现搭子的模型清单。
 //
 // 网页凭证走的是云端网关 `dumate-svc.baidu.com/gateway/apis/v1`，它只认
-// **七个路由名**（2026-11-06 真机实测，个人版与企业租户同一套）：
+// **六个路由名**（2026-11-06 真机实测，个人版与企业租户同一套）：
 //
-//	model-text          glm-53              deepseek-v4-pro
-//	kimi-k31            glm-53-flash        deepseek-v41-flash
-//	qwen38-flash
+//	model-text          glm-53              glm-53-flash
+//	kimi-k31            deepseek-v41-flash  qwen38-flash
+//
+// deepseek-v4-pro 本在清单里，2026-12-06 从 dumate2 起摘除：当前账号对它
+// 返回 `400 code 11136 model not allowed`，注册了只会分流到必然失败的通道。
+// 同名模型 qoder / workbuddy 也在提供，摘除后客户端仍可走那两家。
 //
 // 社区流传的其它名字（deepseek-v4.1 / kimi-k3.1-pro / glm-5.3 / qwen-3.8-flash）
 // 与桌面后端真名（deepseek-v4.1-flash-low-latency / glm-5.2）打到云端网关
@@ -47,9 +50,6 @@ type Model struct {
 	Thinking bool
 }
 
-// upstreamDeepSeekPro 是 DeepSeek V4 Pro 的上游路由名。
-const upstreamDeepSeekPro = "deepseek-v4-pro"
-
 // 注册名一般就是上游路由名：宿主注册时会统一加 `<vendorID>-` 前缀
 // （dumate-model-text），因此这里**不要**自己再拼一遍，否则会变成
 // dumate-dumate-model-text。
@@ -66,11 +66,6 @@ func bundledModels() []Model {
 			ID: "model-text", Upstream: "model-text",
 			Name: "DuMate 智能路由", Description: "搭子默认智能路由，按任务自动选后端（实测落在 deepseek-v4.1-flash）",
 			ContextWindow: 1000000, MaxOutputTokens: 384000, SupportsImages: true,
-		},
-		{
-			ID: upstreamDeepSeekPro, Upstream: upstreamDeepSeekPro,
-			Name: "DeepSeek V4 Pro (搭子)", Description: "搭子通道的 DeepSeek V4 Pro",
-			ContextWindow: 1000000, MaxOutputTokens: 384000,
 		},
 		{
 			ID: "deepseek-v41-flash-dm", Upstream: "deepseek-v41-flash",

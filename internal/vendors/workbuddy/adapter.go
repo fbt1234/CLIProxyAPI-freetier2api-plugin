@@ -11,6 +11,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"strings"
 	"sync"
@@ -27,6 +28,9 @@ type adapter struct {
 	*core.NativeAdapter[*Credential]
 	region Region
 	rt     *runtime
+
+	creditMu       sync.Mutex
+	creditCooldown map[creditAccount]time.Time
 }
 
 // Instances 构造 WorkBuddy 的两个区域实例。
@@ -200,6 +204,11 @@ func (v *adapter) Execute(ctx context.Context, cred *core.Credential, req *core.
 	if errNative != nil {
 		return nil, errNative
 	}
+	account := creditAccount{fileID: cred.FileIDValue(), uid: native.UIDValue()}
+	if errCooldown := v.checkCreditCooldown(account); errCooldown != nil {
+		return nil, errCooldown
+	}
+	v.rt.noteTrialUse(string(v.region), req.Model)
 	client := v.client(ctx)
 	result, errChat := client.Chat(ChatRequest{
 		Credential: native,
@@ -209,8 +218,7 @@ func (v *adapter) Execute(ctx context.Context, cred *core.Credential, req *core.
 		Meta:       ChatMetaFromBody(req.Payload),
 	})
 	if errChat != nil {
-		v.noteModelBlocked(native, req.Model, errChat)
-		return nil, errChat
+		return nil, v.handleChatError(account, native, req.Model, errChat)
 	}
 	return &pluginapi.ExecutorResponse{
 		Payload: result.Response,
@@ -224,6 +232,11 @@ func (v *adapter) ExecuteStream(ctx context.Context, cred *core.Credential, req 
 	if errNative != nil {
 		return errNative
 	}
+	account := creditAccount{fileID: cred.FileIDValue(), uid: native.UIDValue()}
+	if errCooldown := v.checkCreditCooldown(account); errCooldown != nil {
+		return errCooldown
+	}
+	v.rt.noteTrialUse(string(v.region), req.Model)
 	client := v.client(ctx)
 	reader, errStream := client.ChatStream(ChatRequest{
 		Credential: native,
@@ -233,8 +246,7 @@ func (v *adapter) ExecuteStream(ctx context.Context, cred *core.Credential, req 
 		Meta:       ChatMetaFromBody(req.Payload),
 	})
 	if errStream != nil {
-		v.noteModelBlocked(native, req.Model, errStream)
-		return errStream
+		return v.handleChatError(account, native, req.Model, errStream)
 	}
 	defer func() { _ = reader.Close() }()
 
@@ -242,9 +254,75 @@ func (v *adapter) ExecuteStream(ctx context.Context, cred *core.Credential, req 
 	// 空流不算失败：上游有时返回一条没有任何 delta 的流，
 	// 把它当错误会让客户端收到无意义的错误帧。
 	if errForward != nil && !IsEmptyStreamError(errForward) && ctx.Err() == nil {
-		return errForward
+		return v.handleChatError(account, native, req.Model, errForward)
 	}
 	return nil
+}
+
+// Without an upstream reset or retry hint, recheck later rather than treating
+// exhausted credits as a burst limit. This is not a predicted refill time.
+const unknownCreditResetRetry = 30 * time.Minute
+
+type creditAccount struct {
+	fileID string
+	uid    string
+}
+
+// CPA versions that schedule plugin errors per model may still select the same
+// depleted credential for a different model. Reject it before contacting
+// WorkBuddy and return the remaining cooldown, not a fresh one.
+func (v *adapter) checkCreditCooldown(account creditAccount) error {
+	v.creditMu.Lock()
+	defer v.creditMu.Unlock()
+	if remaining := time.Until(v.creditCooldown[account]); remaining > 0 {
+		return &core.Failure{
+			Kind:      core.FailureKindHardCredit,
+			Status:    http.StatusTooManyRequests,
+			Msg:       "WorkBuddy credits exhausted; credential is cooling down",
+			RetryWait: remaining,
+		}
+	}
+	delete(v.creditCooldown, account)
+	return nil
+}
+
+func (v *adapter) handleChatError(account creditAccount, native *Credential, model string, err error) error {
+	var failure *core.Failure
+	if !errors.As(err, &failure) || failure.Kind != core.FailureKindHardCredit {
+		v.noteModelBlocked(native, model, err)
+		return err
+	}
+
+	v.creditMu.Lock()
+	defer v.creditMu.Unlock()
+	now := time.Now()
+	deadline := v.creditCooldown[account]
+	if !deadline.After(now) {
+		deadline = failure.ResetAt
+		if !deadline.After(now) {
+			wait := failure.RetryWait
+			if wait <= 0 {
+				wait = unknownCreditResetRetry
+			}
+			deadline = now.Add(wait)
+		}
+		// Don't retain expired entries for credentials that were removed.
+		for key, until := range v.creditCooldown {
+			if !until.After(now) {
+				delete(v.creditCooldown, key)
+			}
+		}
+		if v.creditCooldown == nil {
+			v.creditCooldown = make(map[creditAccount]time.Time)
+		}
+		v.creditCooldown[account] = deadline
+	}
+
+	result := *failure
+	// CPA's 402 cooldown is fixed; its 429 path honors RetryAfter.
+	result.Status = http.StatusTooManyRequests
+	result.RetryWait = deadline.Sub(now)
+	return &result
 }
 
 // noteModelBlocked 把「上游说没有这个模型」记进运行时隔离表。
@@ -510,6 +588,20 @@ func (v *adapter) LoadModelCache(cached []core.CachedModel) {
 	v.rt.loadCachedModelsFromState(filtered)
 }
 
+// RefreshModels 实现 core.ModelRefresher：控制台「读取模型清单」时绕过
+// 本地目录缓存，直接向上游要一份最新目录，并整体替换缓存。
+//
+// 整体替换是关键：活动/试用模型到期后上游会把它们从目录里撤掉，只有用新
+// 清单覆盖旧清单，它们才会从控制台消失；合并式更新会让旧条目无限续命。
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	models, errModels := v.client(ctx).FetchModelsForce(v.region)
+	if errModels != nil {
+		return nil, errModels
+	}
+	v.rt.publishEffortTables(models)
+	return modelsToPluginAPI(models), nil
+}
+
 // ConsoleModels 返回控制台模型页需要的展示明细（含积分倍率）。
 func (v *adapter) ConsoleModels() []core.ConsoleModel {
 	cached := v.rt.cachedModels()[NormalizeRegion(string(v.region))]
@@ -614,13 +706,6 @@ func (r *runtime) options(ctx context.Context) Options {
 	}
 }
 
-// ConfigFields 声明 WorkBuddy 专属 YAML 配置。
-func (v *adapter) ConfigFields() []pluginapi.ConfigField {
-	return []pluginapi.ConfigField{
-		{Name: "workbuddy_passthrough_ip", Type: pluginapi.ConfigFieldTypeBoolean, Description: "是否透传客户端 IP，默认关闭。"},
-	}
-}
-
 func ParseBool(raw string, fallback bool) bool {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "1", "true", "yes", "on":
@@ -658,11 +743,17 @@ type runtime struct {
 	// blockedModels 记录上游明确说「该后端无此模型」（11102）的模型，
 	// 键是 realm|model，值是观察到不可用的时刻；过期后自动放行。
 	blockedModels map[string]time.Time
+	// blockedLoaded 表示隔离表是否已从磁盘预热。
+	blockedLoaded bool
+	// trialModels 是当前目录里的试用模型（realm|model），决定隔离时长。
+	trialModels map[string]struct{}
+	// trial 记录试用模型的首次使用与隔离记录。
+	trial trialStore
 }
 
 func newRuntime(env core.Env) *runtime {
 	cfg := defaultRuntimeConfig()
-	rt := &runtime{env: env, modelCache: map[Region]modelCacheEntry{}}
+	rt := &runtime{env: env, modelCache: map[Region]modelCacheEntry{}, trialModels: map[string]struct{}{}}
 	rt.cfg.Store(&cfg)
 	rt.effort.Store(&effortState{Defaults: map[string]string{}, Supported: map[string][]string{}})
 	salt := ""
@@ -776,7 +867,6 @@ var (
 	_ core.Vendor               = (*adapter)(nil)
 	_ core.CheckinProvider      = (*adapter)(nil)
 	_ core.Configurable         = (*adapter)(nil)
-	_ core.ConfigFieldsProvider = (*adapter)(nil)
 	_ core.ConsoleModelProvider = (*adapter)(nil)
 	_ core.CreditsProvider      = (*adapter)(nil)
 	_ core.LoginProvider        = (*adapter)(nil)

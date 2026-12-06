@@ -133,10 +133,10 @@ func TestFetchModelsParsesCreditLevel(t *testing.T) {
 		}
 	}
 
-	// 国内静态表没有上游档位，必须留空而不是把「没给」写成 0/免费。
-	for _, model := range staticCNModels() {
-		if model.Credits != "" {
-			t.Fatalf("静态模型 %s 不应带倍率: %q", model.ID, model.Credits)
+	// 上游没给档位的模型必须留空，而不是把「没给」写成 0/免费。
+	for _, model := range models {
+		if model.ID == "none" && model.Credits != "" {
+			t.Fatalf("未给档位的模型不应带倍率: %q", model.Credits)
 		}
 	}
 }

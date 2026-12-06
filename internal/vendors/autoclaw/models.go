@@ -7,7 +7,7 @@ package autoclaw
 //     含 contextWindow / maxTokens / reasoning 等元数据）；
 //   - cn：同一条 /autoclaw-proxy/proxy/autoclaw-model-config 挂在 cn 基址下
 //     （2026-11-04 实测返回 200 + 5 个模型，与 global 同构），实时拉取；仅在
-//     实时失败时回退 staticCNModels 快照。
+//     实时失败时回退上一次成功落盘的目录快照。
 //
 // 探测需要一把有效凭证；探测失败返回空清单而不是编造清单。
 
@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 )
@@ -82,13 +83,6 @@ func (p modelConfigPayload) entries() []modelConfigEntry {
 	return p.Data.Models
 }
 
-// cnStaticModels 是国内版沙箱 relay 通道的模型表（Agent2API 2026-09 快照）。
-var cnStaticModels = []string{
-	"openclaw", "openclaw/default", "glm-5.3-flash", "glm-2", "zai_auto",
-	"zai_auto-fast", "zai_glm-5.3-flash", "zaicoding_glm-5.3",
-	"tdpsk_deepseek-v4-flash-202605", "tdpsk_deepseek-v4-pro-202606",
-}
-
 // FetchModels 拉取区域模型清单。
 //
 // 两个区域都有实时目录：国际版与国内版共用同一条
@@ -106,13 +100,19 @@ func FetchModels(ctx context.Context, baseURL string, token string, region Regio
 	}
 	models, errModels := fetchModelConfig(ctx, baseURL, token)
 	if errModels != nil {
-		if region.IsGlobal() {
+		// 实时失败：只有**瞬时**故障才用落盘快照兜底。
+		// 凭证失效/额度耗尽这类确定结论必须原样上报——宿主据此淘汰坏凭证，
+		// 拿旧清单顶上去会让控制台一直显示一个已经不能用的账号。
+		if core.IsDefinitiveFailure(errModels) {
 			return nil, errModels
 		}
-		// 国内版：实时失败回退静态快照（2026-09）。快照混进了 relay 通道/
-		// 已下架的模型，只应作为临时兜底，实时成功时以实时目录为准。
-		return staticCNModels(), nil
+		var cached []Model
+		if catalog.Load(catalogVendor, &cached) && len(cached) > 0 {
+			return cached, nil
+		}
+		return nil, errModels
 	}
+	catalog.Save(catalogVendor, models)
 	return models, nil
 }
 
@@ -211,21 +211,8 @@ func modelAcceptsImages(input []string) bool {
 	return false
 }
 
-// staticCNModels 返回国内版静态模型表。
-func staticCNModels() []Model {
-	out := make([]Model, 0, len(cnStaticModels))
-	for _, id := range cnStaticModels {
-		out = append(out, Model{
-			ID:              id,
-			Name:            id,
-			Description:     "AutoClaw 国内版沙箱模型",
-			ContextWindow:   core.DefaultContextWindow(id),
-			MaxOutputTokens: core.DefaultMaxOutputTokens,
-			SupportsTools:   true,
-		})
-	}
-	return out
-}
+// catalogVendor 是落盘快照的键。
+const catalogVendor = "autoclaw"
 
 // RefreshTokenResult 是一次 token 刷新的结果。
 type RefreshTokenResult struct {

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/internal/logger"
@@ -96,7 +97,7 @@ func FetchBenefitModels(ctx context.Context, cred *Credential) ([]Model, error) 
 		if id == "" {
 			continue
 		}
-		contextWindow, maxTokens := applyLimitHints(id, item.ContextWindow, item.MaxTokens)
+		contextWindow, maxTokens := item.ContextWindow, item.MaxTokens
 		models = append(models, Model{
 			ID:            id,
 			Name:          core.FirstNonEmpty(item.ModelName, id),
@@ -179,53 +180,20 @@ type builtinCatalog struct {
 	Models        []builtinEntry `json:"models"`
 }
 
-// bundledCatalog 是无凭证/目录失败时的兜底清单。
+// cachedModels 返回上一次成功拉取的目录（无快照时为空）。
 //
-// 只保留「ID → 上下文/输出上限 + 能力」：描述与倍率一律以线上目录为准，
-// 兜底里再存一份只会在上游调价/改名时静默过期。上限来自 agent detail 的
-// model_parameters（内置目录本身不给这两个数）。
-var bundledCatalog = []Model{
-	{ID: "GLM-5.2", Name: "GLM-5.2", ContextWindow: 202752, MaxTokens: maxOutputTokenCap, SupportsTools: true},
-	{ID: "openpangu-2.0-pro", Name: "OpenPangu-2.0-Pro", ContextWindow: 524288, MaxTokens: maxOutputTokenCap, SupportsTools: true},
-	{ID: "openpangu-2.0-flash", Name: "OpenPangu-2.0-Flash", ContextWindow: 524288, MaxTokens: maxOutputTokenCap, SupportsTools: true},
-	{ID: "glm-5.2-sft-harmony", Name: "GLM-5.2-ArkTS-SPARK", ContextWindow: 202752, MaxTokens: maxOutputTokenCap, SupportsTools: true},
-	{ID: "Qwen3-VL-235B", Name: "Qwen3-VL-235B", SupportsTools: true, SupportsImages: true},
-	{ID: "kimi-k2.6-VL", Name: "Kimi-K2.6-VL", SupportsTools: true, SupportsImages: true},
+// 不保留编译期兜底：写死的 ID 在上游改名后会变成「客户端选得到、请求必报错」
+// 的陷阱。落盘快照至少是上游自己下发过的清单。
+func cachedModels() []Model {
+	var models []Model
+	if catalog.Load(catalogVendor, &models) {
+		return models
+	}
+	return nil
 }
 
-// bundledModels 返回兜底清单的副本，调用方可以安全地增删。
-func bundledModels() []Model {
-	return append([]Model(nil), bundledCatalog...)
-}
-
-// fallbackLimitIndex 是兜底清单的「小写 ID → {上下文, 输出上限}」索引。
-//
-// 解析时按需查表，避免每个目录项都重建一遍兜底清单。
-var fallbackLimitIndex = func() map[string][2]int {
-	index := make(map[string][2]int, len(bundledCatalog))
-	for _, model := range bundledCatalog {
-		index[strings.ToLower(model.ID)] = [2]int{model.ContextWindow, model.MaxTokens}
-	}
-	return index
-}()
-
-// applyLimitHints 用兜底清单补齐缺失的上下文/输出上限。
-//
-// 内置目录不带这两类数字（真实值在 agent detail 里），福利通道也可能缺；
-// 只在缺失侧补位，上游真的给了就以上游为准。
-func applyLimitHints(id string, contextWindow, maxTokens int) (int, int) {
-	if contextWindow > 0 && maxTokens > 0 {
-		return contextWindow, maxTokens
-	}
-	hint := fallbackLimitIndex[strings.ToLower(id)]
-	if contextWindow <= 0 {
-		contextWindow = hint[0]
-	}
-	if maxTokens <= 0 {
-		maxTokens = hint[1]
-	}
-	return contextWindow, maxTokens
-}
+// catalogVendor 是落盘快照的键。
+const catalogVendor = "codearts"
 
 // parseBuiltinModels 解析内置目录响应。
 func parseBuiltinModels(body []byte) ([]Model, error) {
@@ -247,7 +215,8 @@ func parseBuiltinModels(body []byte) ([]Model, error) {
 		if id == "" {
 			continue
 		}
-		contextWindow, maxTokens := applyLimitHints(id, 0, 0)
+		// 内置目录不带上下文/输出上限，未知就留 0，由 core 层按默认值处理。
+		contextWindow, maxTokens := 0, 0
 		models = append(models, Model{
 			ID:   id,
 			Name: core.FirstNonEmpty(entry.ModelName, id),
@@ -270,7 +239,7 @@ func parseBuiltinModels(body []byte) ([]Model, error) {
 // 未知时不编造（保持 0，由 core 层决定兜底）。
 func FetchModels(ctx context.Context, cred *Credential) ([]Model, error) {
 	if cred == nil || cred.AccessKeyID == "" {
-		return bundledModels(), nil
+		return cachedModels(), nil
 	}
 
 	// 福利通道清单只在有凭证时拉取：它是「哪些模型能走每日免费额度」的唯一判据。
@@ -300,15 +269,26 @@ func fetchBuiltinCatalog(ctx context.Context, cred *Credential) ([]byte, error) 
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("builtin catalog status %d", resp.StatusCode)
+		return nil, &core.Failure{
+			Status: resp.StatusCode,
+			Kind:   core.ClassifyStatus(resp.StatusCode),
+			Msg:    fmt.Sprintf("builtin catalog status %d", resp.StatusCode),
+		}
 	}
 	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 }
 
 // modelsFromCatalog 把目录响应落成模型清单：网络失败、非 200、解析失败、
-// 空清单都回落兜底清单，但仍并入福利通道模型。
+// 空清单都回落落盘快照，但仍并入福利通道模型。
 func modelsFromCatalog(body []byte, errFetch error, benefit []Model) []Model {
-	fallback := func() []Model { return mergeBenefitModels(bundledModels(), benefit) }
+	fallback := func() []Model {
+		// 凭证/权限类失败必须原样上报（返回空清单让宿主淘汰凭证），
+		// 只有瞬时故障才拿落盘快照顶。
+		if errFetch != nil && core.IsDefinitiveFailure(errFetch) {
+			return nil
+		}
+		return mergeBenefitModels(cachedModels(), benefit)
+	}
 	if errFetch != nil {
 		logger.Debug("codearts：拉取内置模型目录失败：%v", errFetch)
 		return fallback()
@@ -321,7 +301,10 @@ func modelsFromCatalog(body []byte, errFetch error, benefit []Model) []Model {
 	if len(models) == 0 {
 		return fallback()
 	}
-	return mergeBenefitModels(models, benefit)
+	merged := mergeBenefitModels(models, benefit)
+	// 成功的一轮落盘，供下一轮上游抖动时兜底。
+	catalog.Save(catalogVendor, merged)
+	return merged
 }
 
 // mergeBenefitModels 把福利通道模型并进清单，已存在的 ID 不重复添加。

@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/logger"
 )
@@ -29,68 +30,77 @@ type Model struct {
 	Variant       string
 }
 
-// bundledModels 返回 MiniMax Code 的内置模型清单（探测失败时的兜底）。
-func bundledModels() []Model {
-	return []Model{
-		{
-			ID:            "minimax-agent",
-			Name:          "MiniMax Agent",
-			Description:   "通用 Agent，自动规划并调用工具",
-			ContextWindow: 128000,
-			MaxOutput:     8192,
-			SupportsTools: true,
-			UpstreamModel: "",
-		},
-		{
-			ID:            "minimax-m3",
-			Name:          "MiniMax M3",
-			Description:   "对话模式，响应更快",
-			ContextWindow: 1000000,
-			MaxOutput:     16384,
-			SupportsTools: true,
-			UpstreamModel: "MiniMax-M3",
-		},
-		{
-			ID:            "minimax-m3-thinking",
-			Name:          "MiniMax M3 Thinking",
-			Description:   "深度思考模式，推理内容走 reasoning_content",
-			ContextWindow: 1000000,
-			MaxOutput:     16384,
-			SupportsTools: true,
-			IsReasoning:   true,
-			UpstreamModel: "MiniMax-M3",
-			Variant:       "thinking",
-		},
-		{
-			ID:            "minimax-m3.1-flash",
-			Name:          "MiniMax M3.1 Flash",
-			Description:   "新一代 Flash 模型，512K 上下文，响应更快",
-			ContextWindow: 512000,
-			MaxOutput:     16384,
-			SupportsTools: true,
-			UpstreamModel: "MiniMax-M3.1-Flash",
-		},
-		{
-			ID:            "minimax-m3.1-flash-thinking",
-			Name:          "MiniMax M3.1 Flash Thinking",
-			Description:   "M3.1 Flash 的深度思考模式",
-			ContextWindow: 512000,
-			MaxOutput:     16384,
-			SupportsTools: true,
-			IsReasoning:   true,
-			UpstreamModel: "MiniMax-M3.1-Flash",
-			Variant:       "thinking",
-		},
-		{
-			ID:            "minimax-m2.7",
-			Name:          "MiniMax M2.7",
-			Description:   "上一代对话模型",
-			ContextWindow: 128000,
-			MaxOutput:     8192,
-			SupportsTools: true,
-			UpstreamModel: "MiniMax-M2.7",
-		},
+// defaultAgentModelID 是上游「Agent 模式」的协议默认项（不带 model_id，
+// 由上游按账号挑模型）。它不是模型目录的一部分，只是请求协议的缺省值。
+const defaultAgentModelID = "minimax-agent"
+
+// defaultAgentModel 返回协议默认的 Agent 模式条目。
+func defaultAgentModel() Model {
+	return Model{
+		ID:            defaultAgentModelID,
+		Name:          "MiniMax Agent",
+		Description:   "通用 Agent，自动规划并调用工具",
+		ContextWindow: core.DefaultContextWindowTokens,
+		MaxOutput:     core.DefaultMaxOutputTokens,
+		SupportsTools: true,
 	}
+}
+
+// staticModels 返回注册用的骨架清单。
+//
+// 唯一的上游来源是账号工作区的 /config（按账号列出 model_id 与可用变体），
+// 它由 ModelsForAuth 合并后落盘；这里读的是那份快照。没有快照时只给协议
+// 默认的 Agent 模式——不再内置一份会过期的模型表。
+func staticModels() []Model {
+	var cached []Model
+	if !catalog.Load(catalogVendor, &cached) || len(cached) == 0 {
+		return []Model{defaultAgentModel()}
+	}
+	hasAgent := false
+	for _, model := range cached {
+		if strings.EqualFold(model.ID, defaultAgentModelID) {
+			hasAgent = true
+			break
+		}
+	}
+	if !hasAgent {
+		cached = append([]Model{defaultAgentModel()}, cached...)
+	}
+	return cached
+}
+
+// catalogVendor 是落盘快照的键。
+const catalogVendor = "minimaxcode"
+
+// hasParam 报告参数列表里是否含某项（大小写不敏感）。
+func hasParam(params []string, name string) bool {
+	for _, param := range params {
+		if strings.EqualFold(strings.TrimSpace(param), name) {
+			return true
+		}
+	}
+	return false
+}
+
+// modelsFromInfo 把宿主契约条目转回内部形态，用于落盘。
+func modelsFromInfo(infos []pluginapi.ModelInfo) []Model {
+	out := make([]Model, 0, len(infos))
+	for _, info := range infos {
+		id := strings.TrimSpace(info.ID)
+		if id == "" {
+			continue
+		}
+		out = append(out, Model{
+			ID:            id,
+			Name:          core.FirstNonEmpty(strings.TrimSpace(info.DisplayName), core.FirstNonEmpty(strings.TrimSpace(info.Name), id)),
+			Description:   info.Description,
+			ContextWindow: info.ContextLength,
+			MaxOutput:     info.MaxCompletionTokens,
+			SupportsTools: hasParam(info.SupportedParameters, "tools"),
+			IsReasoning:   info.Thinking != nil,
+		})
+	}
+	return out
 }
 
 // FindModel 根据客户端请求的模型 ID 查找模型配置。
@@ -100,20 +110,23 @@ func findModel(modelID string) (Model, bool) {
 	if idx := strings.Index(clean, ":"); idx >= 0 {
 		clean = clean[idx+1:]
 	}
-	for _, m := range bundledModels() {
+	for _, m := range staticModels() {
 		if strings.EqualFold(m.ID, clean) {
 			return m, true
 		}
 	}
-	// 默认回落到 minimax-agent
-	return bundledModels()[0], false
+	// 未注册的名字：交给工作区解析按 model_id 直接匹配，解析不到才用 Agent 模式。
+	return Model{ID: clean, Name: clean}, false
 }
 
-// FetchModels 返回供宿主注册的模型清单。
+// FetchModels 返回供宿主注册的模型清单：上次成功合并的账号工作区目录。
+//
+// 无匿名目录接口可打，真正的上游清单来自按账号的 /config（ModelsForAuth
+// 合并后落盘）。没有快照时只有协议默认的 Agent 模式。
 func FetchModels(ctx context.Context, region Region) ([]Model, error) {
 	_ = ctx
 	_ = region
-	return bundledModels(), nil
+	return staticModels(), nil
 }
 
 // 本文件实现「按账号工作区解析上游模型 ID」。

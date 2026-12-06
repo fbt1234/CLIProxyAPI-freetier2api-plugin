@@ -250,14 +250,6 @@ func isUnauthorized(err error) bool {
 	return failure.Status == http.StatusUnauthorized || failure.Status == http.StatusForbidden
 }
 
-// ConfigFields 声明搭子专属配置。
-func (v *adapter) ConfigFields() []pluginapi.ConfigField {
-	return []pluginapi.ConfigField{
-		{Name: "dumate_web_base", Type: pluginapi.ConfigFieldTypeString, Description: "网页端基地址（取 token、签到、积分），默认 https://www.dumate.cn"},
-		{Name: "dumate_gateway_host", Type: pluginapi.ConfigFieldTypeString, Description: "模型网关地址，默认 https://dumate-svc.baidu.com"},
-	}
-}
-
 // NewCredentialJSON 构造一份可供用户导入的标准凭证 JSON。
 //
 // 导出这个函数是为了让根层（或控制台的「添加账号」提示）能生成与解析器
@@ -276,7 +268,6 @@ var (
 	_ core.Vendor               = (*adapter)(nil)
 	_ core.AuthModeReporter     = (*adapter)(nil)
 	_ core.Configurable         = (*adapter)(nil)
-	_ core.ConfigFieldsProvider = (*adapter)(nil)
 	_ core.Refresher            = (*adapter)(nil)
 	_ core.StorageMerger        = (*adapter)(nil)
 	_ core.CheckinProvider      = (*adapter)(nil)

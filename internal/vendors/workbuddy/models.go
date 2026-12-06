@@ -255,11 +255,40 @@ func (c *Client) FetchModels(region Region) ([]ModelInfo, error) {
 	return rt.filterBlockedModels(region, models), nil
 }
 
+// FetchModelsForce 无视缓存窗口强制打一次上游，并用结果整体替换缓存。
+//
+// 与 FetchModels 的差异只有两点：不读 fetchedAt / lastFail，且失败时不回落
+// 旧清单——「读取模型清单」是用户的显式动作，拿旧数据冒充成功会让下架模型
+// 永远看起来还在。
+func (c *Client) FetchModelsForce(region Region) ([]ModelInfo, error) {
+	rt := c.rt
+	models, errFetch := c.fetchModelsFromUpstream(region)
+	if errFetch != nil {
+		rt.modelMu.Lock()
+		cached := rt.modelCache[region]
+		cached.lastFail = time.Now()
+		rt.modelCache[region] = cached
+		rt.modelMu.Unlock()
+		return nil, errFetch
+	}
+
+	rt.modelMu.Lock()
+	rt.modelCache[region] = modelCacheEntry{models: models, fetchedAt: time.Now()}
+	rt.modelMu.Unlock()
+	return rt.filterBlockedModels(region, models), nil
+}
+
 // blockedModelTTL 是「上游明确说没有这个模型」的隔离时长。
 //
 // 11102（service info not found）是上游路由表缺条目，属于全局事实而不是账号
 // 问题；但上游补回来后我们无从得知，所以隔离而非永久删除。
 const blockedModelTTL = 24 * time.Hour
+
+// trialBlockedTTL 是试用模型被上游判死后的隔离时长。
+//
+// 试用横幅在活动结束后仍会被上游继续下发（实测 hy4-preview-f），但调用
+// 必报 11102；24 小时的常规隔离只会让它隔天再冒出来，按活动周期给足。
+const trialBlockedTTL = 30 * 24 * time.Hour
 
 // blockedKey 生成隔离表的键：同一模型在两个域是两条独立条目。
 func blockedKey(region Region, model string) string {
@@ -276,12 +305,17 @@ func (r *runtime) markModelBlocked(region Region, model string) {
 	if model == "" {
 		return
 	}
+	key := blockedKey(region, model)
+	now := time.Now()
 	r.modelMu.Lock()
-	defer r.modelMu.Unlock()
 	if r.blockedModels == nil {
 		r.blockedModels = map[string]time.Time{}
 	}
-	r.blockedModels[blockedKey(region, model)] = time.Now()
+	r.blockedModels[key] = now
+	r.modelMu.Unlock()
+	// 落盘：试用横幅在活动结束后仍会被上游继续下发，重启后如果只剩内存
+	// 隔离，已经确认下线的模型会重新出现在清单里。
+	r.trialFor().noteBlocked(r.trialStatePath(), key, now)
 }
 
 // filterBlockedModels 摘掉隔离期内的模型；顺带清理过期条目。
@@ -290,13 +324,20 @@ func (r *runtime) markModelBlocked(region Region, model string) {
 func (r *runtime) filterBlockedModels(region Region, models []ModelInfo) []ModelInfo {
 	r.modelMu.Lock()
 	defer r.modelMu.Unlock()
+	r.hydrateBlockedLocked()
 	if len(r.blockedModels) == 0 {
 		return models
 	}
 	now := time.Now()
 	blocked := make(map[string]struct{}, len(r.blockedModels))
 	for key, at := range r.blockedModels {
-		if now.Sub(at) > blockedModelTTL {
+		ttl := blockedModelTTL
+		if _, isTrial := r.trialModels[key]; isTrial {
+			// 试用模型一旦报 11102，基本等于活动结束；24 小时后回归没有意义，
+			// 用更长的隔离期，避免「今天隐藏、明天又出现」。
+			ttl = trialBlockedTTL
+		}
+		if now.Sub(at) > ttl {
 			delete(r.blockedModels, key)
 			continue
 		}
@@ -489,8 +530,10 @@ type v3ConfigResponse struct {
 	ProductFeaturesConfig struct {
 		ModelTrialBanner struct {
 			Banners []struct {
-				ModelID       string `json:"modelId"`
-				TargetModelID string `json:"targetModelId"`
+				ModelID         string `json:"modelId"`
+				TargetModelID   string `json:"targetModelId"`
+				TrialDays       int    `json:"trialDays"`
+				FirstUseTimeKey string `json:"firstUseTimeKey"`
 			} `json:"banners"`
 		} `json:"ModelTrialBanner"`
 	} `json:"productFeaturesConfig"`
@@ -642,6 +685,11 @@ func (c *Client) probeV3Config(region Region, userAgent string) ([]ModelInfo, er
 	for _, banner := range payload.ProductFeaturesConfig.ModelTrialBanner.Banners {
 		trialID := strings.TrimSpace(banner.ModelID)
 		if trialID == "" || containsModelID(models, trialID) {
+			continue
+		}
+		// 试用期从首次使用起算，到期后上游不再适合展示（调用也会被拒）。
+		c.rt.registerTrialModel(region, trialID)
+		if c.rt.trialExpired(string(region), trialID, banner.TrialDays) {
 			continue
 		}
 		targetID := strings.TrimSpace(banner.TargetModelID)

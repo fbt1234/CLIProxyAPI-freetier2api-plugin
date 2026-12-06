@@ -7,8 +7,8 @@ package cline
 // 实测免费模型的 tags 可能为空，因此「是否免费」必须按**在哪个数组里**判定，
 // 只看 tags 会把免费模型误判成付费。
 //
-// 探测失败时退回内置兜底清单：没有模型注册比注册一份可能过时的清单更糟
-// （客户端会看不到任何模型）。
+// 探测失败时退回上一次成功落盘的快照（internal/catalog）。不内置清单：
+// 写死的 ID 会随上游改名过期，过期清单比空清单更容易误导客户端。
 
 import (
 	"context"
@@ -19,12 +19,16 @@ import (
 	"strings"
 	"time"
 
+	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 )
 
 // modelsHTTPTimeout 是模型清单请求的上限。
 const modelsHTTPTimeout = 15 * time.Second
+
+// catalogVendor 是落盘快照的键。
+const catalogVendor = "cline"
 
 // Model 是一个 Cline 上游模型。
 type Model struct {
@@ -81,6 +85,7 @@ func FetchModels(ctx context.Context, baseURL string) ([]Model, error) {
 	if len(models) == 0 {
 		return nil, fmt.Errorf("models response contained no usable entries")
 	}
+	catalog.Save(catalogVendor, models)
 	return models, nil
 }
 
@@ -167,20 +172,4 @@ func hasReasoningTag(tags []string) bool {
 		}
 	}
 	return false
-}
-
-// bundledModels 是内置的兜底模型清单。
-//
-// 来源：cline2api 的 builtinModels 常量（离线兜底），不是凭空构造的。
-// 真实可用集合以「刷新模型」拉到的实时清单为准。
-func bundledModels() []Model {
-	return []Model{
-		{ID: "cline-free/deepseek-v4.1-flash", Name: "DeepSeek V4.1 Flash", Cost: CostFree, ContextWindow: 200000, MaxOutputTokens: 16384, SupportsTools: true},
-		{ID: "cline-free/gemini-3.8-flash", Name: "Gemini 3.8 Flash", Cost: CostFree, ContextWindow: 200000, MaxOutputTokens: 16384, SupportsTools: true},
-		{ID: "cline-free/mimo-v2.6-flash", Name: "MiMo v2.6 Flash", Cost: CostFree, ContextWindow: 200000, MaxOutputTokens: 16384, SupportsTools: true},
-		{ID: "cline-pass/glm-5.3", Name: "GLM-5.3", Cost: CostPass, ContextWindow: 200000, MaxOutputTokens: 16384, SupportsTools: true},
-		{ID: "cline-pass/kimi-k3", Name: "Kimi K3", Cost: CostPass, ContextWindow: 200000, MaxOutputTokens: 16384, SupportsTools: true},
-		{ID: "cline-pass/deepseek-v4-pro", Name: "DeepSeek V4 Pro", Cost: CostPass, ContextWindow: 200000, MaxOutputTokens: 32768, SupportsTools: true, IsReasoning: true},
-		{ID: "cline-pass/qwen3.8-max", Name: "Qwen3.8 Max", Cost: CostPass, ContextWindow: 200000, MaxOutputTokens: 16384, SupportsTools: true},
-	}
 }

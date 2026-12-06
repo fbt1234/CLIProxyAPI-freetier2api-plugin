@@ -36,6 +36,12 @@
   // 偏好存为对象映射 { [colKey]: boolean }：
   // 缺省时按各列的 defaultShow 处理，具备自然扩展性与向后兼容性。
   var MODEL_COLUMNS_STORE_KEY = "freetier-model-optional-columns";
+  // selectedModels 是模型勾选的**唯一来源**，键为 scope_id（宿主注册键）。
+  //
+  // 只读 DOM 会在每次重渲染时丢光勾选：筛选、排序、刷新、切换列都会重建表格，
+  // 用户勾完再敲一下筛选框，勾选就没了，批量停用会静默变成「什么都没选」。
+  // 与账号表一致：状态放内存，渲染时回填，被筛掉的行保留勾选。
+  var selectedModels = {};
   var columnPrefs = readColumnPrefs();
   var creditsSortOrder = null; // null | "asc" | "desc"
 
@@ -94,6 +100,13 @@
     var host = document.getElementById("models");
     host.textContent = "";
     var filter = (document.getElementById("modelFilter").value || "").trim().toLowerCase();
+    // 勾选集合按**全部模型**对齐：已下线的模型不该留着勾选状态，
+    // 否则下一次批量操作会把一个不存在的 ID 发给后端。
+    var present = {};
+    allModels.forEach(function (m) { present[String(m.scope_id || m.id)] = true; });
+    Object.keys(selectedModels).forEach(function (key) {
+      if (!present[key]) delete selectedModels[key];
+    });
     var list = allModels.filter(function (m) {
       if (!filter) return true;
       var vendor = vendorLabel(m.vendor_id, m.realm);
@@ -137,7 +150,11 @@
       }
       return compareDefault(a, b);
     });
-    setText("modelCount", allModels.length ? "（" + list.length + " / " + allModels.length + "）" : "");
+    // 计数与账号表同一口径：有筛选时给「可见 / 总数」，无筛选时只给总数。
+    // 这里是 modelCount 的唯一写入点——调用方再写一次会覆盖成总数。
+    setText("modelCount", allModels.length
+      ? t("（") + (filter ? list.length + " / " + allModels.length : allModels.length) + t("）")
+      : "");
 
     // 没有模型时只留一行提示，不要渲染一张全是 "—" 的空表。
     if (!list.length) {
@@ -185,6 +202,7 @@
       table.appendChild(row);
     });
     host.appendChild(table);
+    syncScrollHints();
   }
 
   // ---- 模型表的单元格 ----
@@ -194,8 +212,15 @@
     var cell = el("td");
     var checkbox = document.createElement("input");
     checkbox.type = "checkbox";
-    checkbox.checked = false;
-    checkbox.setAttribute("data-model-id", model.scope_id || model.id);
+    var key = String(model.scope_id || model.id);
+    checkbox.checked = !!selectedModels[key];
+    checkbox.setAttribute("data-model-id", key);
+    // 与账号表一致：勾选框没有 <label>，用模型名当可访问名称。
+    checkbox.setAttribute("aria-label", model.alias || model.name || model.id || t("选择模型"));
+    checkbox.addEventListener("change", function () {
+      if (checkbox.checked) selectedModels[key] = true;
+      else delete selectedModels[key];
+    });
     cell.appendChild(checkbox);
     return cell;
   }
@@ -267,11 +292,20 @@
 
   // selectedModelIDs 取当前勾选的模型（用于批量操作）。
   function selectedModelIDs() {
-    var ids = [];
+    return Object.keys(selectedModels);
+  }
+
+  // setAllModelsSelected 勾选/取消**当前可见**的模型（与账号表同一语义）。
+  // 被筛选隐藏的行不动它们的勾选：筛选只决定看得见哪些行。
+  function setAllModelsSelected(selected) {
     Array.prototype.forEach.call(
       document.querySelectorAll("#models input[type=checkbox][data-model-id]"),
-      function (box) { if (box.checked) ids.push(box.getAttribute("data-model-id")); });
-    return ids;
+      function (box) {
+        box.checked = selected;
+        var key = box.getAttribute("data-model-id");
+        if (selected) selectedModels[key] = true;
+        else delete selectedModels[key];
+      });
   }
 
   // toggleModels 批量禁用/启用选中的模型。
@@ -285,6 +319,8 @@
     var verb = disabled ? t("停用") : t("启用");
     api("POST", "/models/toggle", { models: ids, disabled: disabled }).then(function (data) {
       if (!data) return;
+      // 已执行的勾选就地清掉：动作已完成，留着会让用户以为还要再点一次。
+      ids.forEach(function (id) { delete selectedModels[id]; });
       banner("ok", t("已") + verb + " " + (data.changed || ids.length) + t(" 个模型，正在同步到宿主…"));
       syncModelConfig();
       loadModels(false);
@@ -359,8 +395,9 @@
     api("GET", "/models").then(function (data) {
       if (!data) return;
       allModels = (data && data.models) || [];
+      // renderModels 负责计数文案，这里不再写一次（旧实现会把「可见 / 总数」
+      // 覆盖成总数，筛选时计数看起来像没生效）。
       renderModels();
-      setText("modelCount", allModels.length ? "（" + allModels.length + "）" : "");
       // 后端仍在为缺缓存的供应商补探测：最多等二轮（约 6 秒）再收手，
       // 避免页面停在「少了几家」的半成品状态，也不会无限轮询。
       if (data && data.pending_probes && modelsPollLeft > 0) {

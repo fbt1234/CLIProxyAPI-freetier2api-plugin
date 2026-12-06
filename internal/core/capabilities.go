@@ -51,6 +51,18 @@ type ModelsProvider interface {
 	ModelsForAuth(ctx context.Context, cred *Credential) ([]pluginapi.ModelInfo, error)
 }
 
+// ModelRefresher 由「模型清单带缓存」的供应商实现。
+//
+// StaticModels 允许命中供应商自己的缓存（WorkBuddy 1 小时、Trae 10 分钟），
+// 这对常规调用是对的，但控制台「读取模型清单」是用户显式要求「现在去上游拿
+// 一份」——继续返回缓存会让下架/到期的活动模型一直留在列表里。实现本接口
+// 的供应商必须绕过一切缓存打一次上游，并用结果整体替换缓存。
+//
+// 未实现时调用方回落到 StaticModels。
+type ModelRefresher interface {
+	RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error)
+}
+
 // LoginProvider 由提供多步登录（设备码 / OAuth）的供应商实现。
 //
 // **实现它即表示支持登录**：控制台据此显示「添加账号」入口。
@@ -355,10 +367,18 @@ func RefreshVendor(vendor Vendor, ctx context.Context, cred *Credential) (*Crede
 
 // EstimateTokens 按字节数估算 token（偏保守，倾向高估）。
 func EstimateTokens(payload []byte) int {
-	if len(payload) == 0 {
+	return EstimateTokensForSize(len(payload))
+}
+
+// EstimateTokensForSize 与 EstimateTokens 同口径，但只吃长度。
+//
+// 调用方已经把几份载荷的长度加起来了（例如客户端原始请求体 + 翻译后的 payload），
+// 没必要为了估算再把它们复制拼接一遍——长上下文下那次复制与请求体等大。
+func EstimateTokensForSize(size int) int {
+	if size <= 0 {
 		return 0
 	}
-	tokens := len(payload) / 3
+	tokens := size / 3
 	if tokens < 1 {
 		return 1
 	}
@@ -375,11 +395,6 @@ func QuotaUnsupported(vendor Vendor) error {
 func LoginUnsupported(vendor Vendor) error {
 	return NewPluginError("login_unsupported",
 		vendor.Name()+" 不支持登录：请用「添加 API Key」方式添加", http.StatusNotImplemented)
-}
-
-// ConfigFieldsProvider 由需要声明 YAML 配置字段的供应商实现。
-type ConfigFieldsProvider interface {
-	ConfigFields() []pluginapi.ConfigField
 }
 
 // ── 套餐领取 ────────────────────────────────────────────────────────────────

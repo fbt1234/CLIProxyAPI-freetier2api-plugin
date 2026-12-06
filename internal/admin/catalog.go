@@ -63,6 +63,10 @@ type cachedVendor struct {
 	// 宿主契约 pluginapi.ModelInfo 没有这个字段，只能由供应商的
 	// ConsoleModels 能力单独提供。
 	credits map[string]string
+	// fetchedAt 是这份清单的成功探测时刻。整轮注册/静态列表据此判断能否
+	// 复用缓存：宿主启动时会连着调用 static 与 register，没有这层复用就是
+	// 把同一批上游请求原样打两遍。
+	fetchedAt time.Time
 }
 
 // New 创建 Catalog。
@@ -359,11 +363,26 @@ func (c *Catalog) cacheProbed(vendorID string, models []pluginapi.ModelInfo) boo
 	credits := c.creditsFromProvider(vendorID)
 	c.mu.Lock()
 	c.cached[vendorID] = cachedVendor{
-		models:  append([]pluginapi.ModelInfo(nil), models...),
-		credits: credits,
+		models:    append([]pluginapi.ModelInfo(nil), models...),
+		credits:   credits,
+		fetchedAt: time.Now(),
 	}
 	c.mu.Unlock()
 	return true
+}
+
+// cacheFresh 报告某供应商的缓存是否在 ttl 内且非空。
+//
+// 只看成功探测的时间点：失败不刷新 fetchedAt，因此失败后下一次调用仍会重试，
+// 不会被「刚失败过」的缓存挡住（失败冷却由 probeAt 单独负责）。
+func (c *Catalog) cacheFresh(vendorID string, ttl time.Duration) bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry := c.cached[vendorID]
+	if len(entry.models) == 0 || entry.fetchedAt.IsZero() {
+		return false
+	}
+	return time.Since(entry.fetchedAt) < ttl
 }
 
 // creditsFromProvider 读取供应商自报的倍率表（官方模型 ID → 文案）。
@@ -451,6 +470,11 @@ const (
 	modelProbeWait = 3 * time.Second
 	// modelProbeTimeout 是补探测自身的上游调用上限。
 	modelProbeTimeout = 30 * time.Second
+	// modelProbeStaleTTL 是控制台清单的保鲜期。取 0 表示每次打开模型页都
+	// 向上游要一份当前目录：活动模型（如 Qoder 的 HungerG、WorkBuddy 的
+	// hy4-preview-f）到期后上游随时可能撤掉或停止放行，缓存一分钟都会让
+	// 列表与实际可用性对不上。失败重试仍受 modelProbeTTL 冷却约束。
+	modelProbeStaleTTL = 0 * time.Second
 )
 
 // EnsureModels 在缓存为空时为某供应商触发一次补探测（不等待完成）。
@@ -464,7 +488,9 @@ const (
 // 串行等待把页面拖慢成 N 倍的上游延迟。
 func (c *Catalog) EnsureModels(vendor core.Vendor) {
 	vendorID := vendor.ID()
-	if len(c.Registered(vendorID)) > 0 {
+	// 缓存还在保鲜期内就不打扰上游；过期（包括「从 state.json 恢复、没有
+	// fetchedAt」的条目）则重拉一次，避免活动模型下架后仍留在控制台。
+	if c.cacheFresh(vendorID, modelProbeStaleTTL) {
 		return
 	}
 
@@ -478,7 +504,7 @@ func (c *Catalog) EnsureModels(vendor core.Vendor) {
 	}
 	pending := make(chan struct{})
 	c.probing[vendorID] = pending
-	go c.probeVendor(vendor, pending)
+	go c.probeVendor(vendor, pending, true)
 }
 
 // WaitProbes 等待所有进行中的补探测，最多等 timeout。
@@ -518,10 +544,10 @@ func (c *Catalog) ProbesRunning() int {
 //
 // 冷却只对失败打点：成功后再来一次补探测应当照常进行，否则一次成功会
 // 把接下来 30 秒的补探测全部挡掉。
-func (c *Catalog) probeVendor(vendor core.Vendor, done chan struct{}) {
+func (c *Catalog) probeVendor(vendor core.Vendor, done chan struct{}, force bool) {
 	vendorID := vendor.ID()
 	ctx, cancel := context.WithTimeout(context.Background(), modelProbeTimeout)
-	models, errModels := vendor.StaticModels(ctx)
+	models, errModels := c.probeModels(ctx, vendor, force)
 	cancel()
 
 	wrote := false
@@ -915,14 +941,100 @@ func (c *Catalog) VendorForAliasScope(scope string) (string, string) {
 	return ids[0], bare
 }
 
-// StaticModels 返回所有启用且有凭证的供应商的模型并集（同名合并）。
+// 整轮探测的并发与复用参数。
+const (
+	// modelSweepConcurrency 是一轮里同时在跑的供应商探测数。
+	//
+	// 串行探测的耗时是各供应商延迟之和：八家 × 每家一两秒，宿主注册就要卡
+	// 十几秒，控制台「读取模型清单」看起来像卡死。并发四路把总耗时压到最慢
+	// 那家的量级，又不至于同时把上游打满。
+	modelSweepConcurrency = 4
+	// modelSweepVendorTimeout 是单家供应商在一轮探测里的上限。
+	//
+	// 一家挂住不能拖垮整轮：超时按探测失败处理，有缓存就回落缓存。
+	modelSweepVendorTimeout = 20 * time.Second
+	// modelSweepTTL 是成功清单的复用窗口。
+	//
+	// 宿主启动时会先 static 再 register，控制台刷新也读同一份数据；没有这个
+	// 窗口，一次启动就把全部供应商的上游请求原样打两遍。窗口内直接复用缓存，
+	// 手动「读取模型清单」与后台强制刷新走 force 绕过。
+	modelSweepTTL = 3 * time.Minute
+)
+
+// probeModels 调用供应商的模型探测。
 //
-// 诊断约定：某供应商没出现在结果里时，这里必须留下可读的原因（域未启用 /
-// 没有可用凭证 / 探测失败）。否则用户只看到「模型列表是空的」，无从下手。
-func (c *Catalog) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
-	var all []pluginapi.ModelInfo
-	var firstErr error
-	active := hostbridge.ActiveVendorSet(ctx, "", c.registry)
+// force 时优先走 ModelRefresher：供应商自己的目录缓存（WorkBuddy 1 小时、
+// Trae 10 分钟）会把「用户点了读取清单」变成一次缓存回读，上游下架的模型
+// 因此永远不消失。没有实现该接口的供应商本来就没有缓存，StaticModels 等价。
+func (c *Catalog) probeModels(ctx context.Context, vendor core.Vendor, force bool) ([]pluginapi.ModelInfo, error) {
+	if force {
+		if refresher, okRefresher := core.As[core.ModelRefresher](vendor); okRefresher {
+			return refresher.RefreshModels(ctx)
+		}
+	}
+	return vendor.StaticModels(ctx)
+}
+
+// probeVendors 并发探测一批供应商，返回 vendorID → 官方清单。
+//
+// 约定：
+//   - 失败不丢缓存：探测报错时若已有缓存就回落到缓存，errs 里仍记下原因；
+//   - TTL 内且缓存非空的供应商直接复用，不打上游（force 时忽略）；
+//   - 缓存写入在并发段内完成，因为 cacheProbed 要向供应商取倍率表。
+func (c *Catalog) probeVendors(ctx context.Context, vendors []core.Vendor, force bool) (map[string][]pluginapi.ModelInfo, map[string]error) {
+	results := make(map[string][]pluginapi.ModelInfo, len(vendors))
+	errs := make(map[string]error)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, modelSweepConcurrency)
+
+	for _, vendor := range vendors {
+		vendor := vendor
+		vendorID := vendor.ID()
+		if !force && c.cacheFresh(vendorID, modelSweepTTL) {
+			mu.Lock()
+			results[vendorID] = c.Registered(vendorID)
+			mu.Unlock()
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			probeCtx, cancel := context.WithTimeout(ctx, modelSweepVendorTimeout)
+			models, errModels := c.probeModels(probeCtx, vendor, force)
+			cancel()
+
+			mu.Lock()
+			if errModels != nil {
+				errs[vendorID] = errModels
+				if cached := c.Registered(vendorID); len(cached) > 0 {
+					results[vendorID] = cached
+				}
+				mu.Unlock()
+				return
+			}
+			results[vendorID] = models
+			mu.Unlock()
+
+			c.cacheProbed(vendorID, models)
+		}()
+	}
+	wg.Wait()
+	return results, errs
+}
+
+// sweepVendors 选出参与整轮探测的供应商（区域启用 + 宿主有可用凭证）。
+//
+// 诊断日志留在这里而不是两个调用方各写一遍：某家供应商没出现在清单里时，
+// 原因必须能从日志读出来（区域未启用 / 没有可用凭证）。
+func (c *Catalog) sweepVendors(ctx context.Context) []core.Vendor {
+	// 管理请求的 context 里带着回调 ID，跟随它能让宿主把凭证列表关联回
+	// 当前请求；后台任务（空 ID）仍然可用。
+	active := hostbridge.ActiveVendorSet(ctx, hostbridge.CallbackID(ctx), c.registry)
+	vendors := make([]core.Vendor, 0, len(active))
 	for _, vendor := range c.registry.Vendors() {
 		if !c.RealmEnabled(vendor.Region()) {
 			logger.Debug("模型：跳过 %s（区域 %q 未启用）", vendor.ID(), vendor.Region())
@@ -932,21 +1044,41 @@ func (c *Catalog) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, erro
 			logger.Debug("模型：跳过 %s（无可用凭证）", vendor.ID())
 			continue
 		}
-		models, errModels := vendor.StaticModels(ctx)
-		if errModels != nil {
-			logger.Info("模型：%s 探测失败：%v", vendor.ID(), errModels)
+		vendors = append(vendors, vendor)
+	}
+	return vendors
+}
+
+// StaticModels 返回所有启用且有凭证的供应商的模型并集（同名合并）。
+//
+// 诊断约定：某供应商没出现在结果里时，这里必须留下可读的原因（域未启用 /
+// 没有可用凭证 / 探测失败）。否则用户只看到「模型列表是空的」，无从下手。
+func (c *Catalog) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	vendors := c.sweepVendors(ctx)
+	results, errs := c.probeVendors(ctx, vendors, false)
+	// 整轮探测结束统一落盘：逐个供应商写会把一次注册放大成 N 次磁盘写入。
+	c.persistProbed()
+
+	var all []pluginapi.ModelInfo
+	var firstErr error
+	for _, vendor := range vendors {
+		vendorID := vendor.ID()
+		if errModels, failed := errs[vendorID]; failed {
+			logger.Info("模型：%s 探测失败：%v", vendorID, errModels)
 			if firstErr == nil {
 				firstErr = errModels
 			}
+		}
+		models, okModels := results[vendorID]
+		if !okModels {
 			continue
 		}
-		logger.Info("模型：%s 已注册 %d 个模型", vendor.ID(), len(models))
+		if _, failed := errs[vendorID]; !failed {
+			logger.Info("模型：%s 已注册 %d 个模型", vendorID, len(models))
+		}
 		// 缓存官方 ID 清单供管理页回读（注册路径随后会换成别名）。
-		c.cacheProbed(vendor.ID(), models)
-		all = append(all, c.ApplyAliases(vendor.ID(), c.FilterForVendor(vendor.ID(), models))...)
+		all = append(all, c.ApplyAliases(vendorID, c.FilterForVendor(vendorID, models))...)
 	}
-	// 整轮探测结束统一落盘：逐个供应商写会把一次注册放大成 N 次磁盘写入。
-	c.persistProbed()
 	if len(all) == 0 && firstErr != nil {
 		return nil, firstErr
 	}
@@ -957,29 +1089,32 @@ func (c *Catalog) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, erro
 }
 
 // RefreshFromUpstream 主动刷新所有启用且有凭证的供应商模型清单，返回条目数。
+//
+// 与 StaticModels 共用同一套并发探测，区别只在 force：手动刷新必须真的打上游，
+// 不能被 TTL 缓存挡住。
 func (c *Catalog) RefreshFromUpstream(ctx context.Context) (int, error) {
+	vendors := c.sweepVendors(ctx)
+	results, errs := c.probeVendors(ctx, vendors, true)
+	c.persistProbed()
+
 	total := 0
 	var firstErr error
-	active := hostbridge.ActiveVendorSet(ctx, "", c.registry)
-	for _, vendor := range c.registry.Vendors() {
-		if !c.RealmEnabled(vendor.Region()) || !active[vendor.ID()] {
-			logger.Debug("模型：刷新跳过 %s（区域启用=%t，有凭证=%t）",
-				vendor.ID(), c.RealmEnabled(vendor.Region()), active[vendor.ID()])
-			continue
-		}
-		models, errModels := vendor.StaticModels(ctx)
-		if errModels != nil {
-			logger.Info("模型：刷新 %s 失败：%v", vendor.ID(), errModels)
+	for _, vendor := range vendors {
+		vendorID := vendor.ID()
+		if errModels, failed := errs[vendorID]; failed {
+			logger.Info("模型：刷新 %s 失败：%v", vendorID, errModels)
 			if firstErr == nil {
 				firstErr = errModels
 			}
 			continue
 		}
-		logger.Info("模型：刷新 %s 得到 %d 个模型", vendor.ID(), len(models))
-		c.cacheProbed(vendor.ID(), models)
+		models, okModels := results[vendorID]
+		if !okModels {
+			continue
+		}
+		logger.Info("模型：刷新 %s 得到 %d 个模型", vendorID, len(models))
 		total += len(models)
 	}
-	c.persistProbed()
 	if total == 0 && firstErr != nil {
 		return 0, firstErr
 	}
