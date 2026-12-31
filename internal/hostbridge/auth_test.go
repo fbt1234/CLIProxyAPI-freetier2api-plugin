@@ -1,11 +1,19 @@
 package hostbridge
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"freetier2api-plugin/cpasdk/pluginabi"
+	"freetier2api-plugin/cpasdk/pluginapi"
 	"freetier2api-plugin/internal/core"
 )
 
@@ -78,4 +86,102 @@ func TestResolveAuthPathNormalizesHostPath(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestActiveVendorSetLoadsCredentialsConcurrently(t *testing.T) {
+	const entryCount = 8
+	entries := make([]core.HostAuth, entryCount)
+	for index := range entries {
+		entries[index] = core.HostAuth{
+			Name:      fmt.Sprintf("test-%02d.json", index),
+			AuthIndex: fmt.Sprintf("auth-%02d", index),
+			Provider:  core.ProviderKey,
+		}
+	}
+	registry := core.NewRegistry()
+	if err := registry.Register(&activeVendorTestVendor{Meta: core.Meta{VendorID: "test", VendorName: "Test", VendorRegion: "cn"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	started := make(chan struct{}, entryCount)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRequests := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseRequests)
+	t.Cleanup(func() { Configure(nil) })
+
+	var active, peak atomic.Int32
+	Configure(func(_ string, method string, payload any) (json.RawMessage, error) {
+		switch method {
+		case pluginabi.MethodHostAuthList:
+			return json.Marshal(entries)
+		case pluginabi.MethodHostAuthGet:
+			raw, errMarshal := json.Marshal(payload)
+			if errMarshal != nil {
+				return nil, errMarshal
+			}
+			var request pluginapi.HostAuthGetRequest
+			if errUnmarshal := json.Unmarshal(raw, &request); errUnmarshal != nil {
+				return nil, errUnmarshal
+			}
+			current := active.Add(1)
+			for previous := peak.Load(); current > previous && !peak.CompareAndSwap(previous, current); previous = peak.Load() {
+			}
+			defer active.Add(-1)
+			started <- struct{}{}
+			<-release
+			return json.Marshal(pluginapi.HostAuthGetResponse{
+				AuthIndex: request.AuthIndex,
+				JSON:      json.RawMessage(`{"vendor":"test"}`),
+			})
+		default:
+			return nil, fmt.Errorf("unexpected host method %q", method)
+		}
+	})
+
+	done := make(chan map[string]bool, 1)
+	go func() { done <- ActiveVendorSet(context.Background(), "", registry) }()
+	for range 6 {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			releaseRequests()
+			t.Fatal("expected six credential reads to overlap")
+		}
+	}
+	select {
+	case <-started:
+		releaseRequests()
+		t.Fatal("active vendor discovery exceeded its concurrency limit")
+	case <-time.After(20 * time.Millisecond):
+	}
+	releaseRequests()
+
+	select {
+	case vendors := <-done:
+		if len(vendors) != 1 || !vendors["test"] {
+			t.Fatalf("active vendors = %v, want only test", vendors)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("active vendor discovery did not finish")
+	}
+	if got := peak.Load(); got != 6 {
+		t.Fatalf("peak concurrent auth reads = %d, want 6", got)
+	}
+}
+
+type activeVendorTestVendor struct{ core.Meta }
+
+func (*activeVendorTestVendor) Match(string, string, map[string]any) bool { return false }
+func (*activeVendorTestVendor) Parse([]byte, string) (*core.Credential, error) {
+	return &core.Credential{}, nil
+}
+func (*activeVendorTestVendor) StaticModels(context.Context) ([]pluginapi.ModelInfo, error) {
+	return nil, nil
+}
+func (*activeVendorTestVendor) Execute(context.Context, *core.Credential, *core.ExecuteRequest) (*pluginapi.ExecutorResponse, error) {
+	return nil, nil
+}
+func (*activeVendorTestVendor) ExecuteStream(context.Context, *core.Credential, *core.ExecuteRequest, core.StreamSink) error {
+	return nil
 }

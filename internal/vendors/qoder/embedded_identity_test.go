@@ -44,6 +44,9 @@ func TestEmbeddedMachineIdentity(t *testing.T) {
 	if embeddedAssetPath() == "" {
 		t.Skip("该平台未内置 runtime-info")
 	}
+	if os.Getenv("QODER_RUNTIME_INFO_SMOKE") != "1" {
+		t.Skip("设置 QODER_RUNTIME_INFO_SMOKE=1 才运行依赖本机环境的原生身份 smoke test")
+	}
 	identity := embeddedMachineIdentity(RegionGlobal)
 	if !identity.Native() {
 		t.Fatalf("未生成机器身份")

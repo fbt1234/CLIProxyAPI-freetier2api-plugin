@@ -3,6 +3,7 @@ package admin
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,10 +16,13 @@ import (
 // sweepVendor 是可计数的供应商桩：StaticModels 的返回值与延迟都由用例控制。
 type sweepVendor struct {
 	core.Meta
-	delay  time.Duration
-	models []pluginapi.ModelInfo
-	err    error
-	calls  atomic.Int32
+	delay   time.Duration
+	models  []pluginapi.ModelInfo
+	err     error
+	calls   atomic.Int32
+	tracker *sweepTracker
+	started chan<- string
+	release <-chan struct{}
 }
 
 func (v *sweepVendor) Match(string, string, map[string]any) bool { return false }
@@ -27,6 +31,15 @@ func (v *sweepVendor) Parse([]byte, string) (*core.Credential, error) {
 }
 func (v *sweepVendor) StaticModels(context.Context) ([]pluginapi.ModelInfo, error) {
 	v.calls.Add(1)
+	if v.tracker != nil {
+		defer v.tracker.leave(v.tracker.enter())
+	}
+	if v.started != nil {
+		v.started <- v.ID()
+	}
+	if v.release != nil {
+		<-v.release
+	}
 	if v.delay > 0 {
 		time.Sleep(v.delay)
 	}
@@ -40,6 +53,25 @@ func (v *sweepVendor) Execute(context.Context, *core.Credential, *core.ExecuteRe
 }
 func (v *sweepVendor) ExecuteStream(context.Context, *core.Credential, *core.ExecuteRequest, core.StreamSink) error {
 	return nil
+}
+
+type sweepTracker struct {
+	active atomic.Int32
+	max    atomic.Int32
+}
+
+func (t *sweepTracker) enter() int32 {
+	active := t.active.Add(1)
+	for {
+		max := t.max.Load()
+		if active <= max || t.max.CompareAndSwap(max, active) {
+			return active
+		}
+	}
+}
+
+func (t *sweepTracker) leave(int32) {
+	t.active.Add(-1)
 }
 
 func newSweepCatalog(t *testing.T, vendors ...core.Vendor) *Catalog {
@@ -181,4 +213,172 @@ func TestProbeVendorsSkipsFailedVendorWithoutCache(t *testing.T) {
 	if len(results["healthy"]) != 1 {
 		t.Fatalf("healthy models = %d, want 1", len(results["healthy"]))
 	}
+}
+
+func TestProbeVendorsCoalescesConcurrentForcedSweeps(t *testing.T) {
+	const callers = 8
+	release := make(chan struct{})
+	started := make(chan string, callers)
+	vendor := &sweepVendor{
+		Meta:    core.Meta{VendorID: "coalesce", VendorName: "coalesce", VendorRegion: "cn"},
+		models:  modelsOf("m", 1),
+		started: started,
+		release: release,
+	}
+	catalog := newSweepCatalog(t, vendor)
+	vendors := []core.Vendor{vendor}
+	key := probeSweepKey(vendors, true, "")
+
+	var wg sync.WaitGroup
+	errs := make(chan error, callers)
+	for range callers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			results, probeErrs := catalog.probeVendors(context.Background(), vendors, true)
+			if len(probeErrs) != 0 || len(results["coalesce"]) != 1 {
+				errs <- errors.New("coalesced sweep returned an incomplete result")
+			}
+		}()
+	}
+
+	waitForSweepWaiters(t, catalog, key, callers)
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	if got := vendor.calls.Load(); got != 1 {
+		t.Fatalf("upstream calls = %d, want 1", got)
+	}
+}
+
+func TestProbeSweepCancellationDoesNotCancelOtherWaiters(t *testing.T) {
+	release := make(chan struct{})
+	started := make(chan string, 1)
+	vendor := &sweepVendor{
+		Meta:    core.Meta{VendorID: "shared", VendorName: "shared", VendorRegion: "cn"},
+		models:  modelsOf("m", 1),
+		started: started,
+		release: release,
+	}
+	catalog := newSweepCatalog(t, vendor)
+	vendors := []core.Vendor{vendor}
+	key := probeSweepKey(vendors, true, "")
+
+	firstCtx, cancelFirst := context.WithCancel(context.Background())
+	firstDone := make(chan error, 1)
+	go func() {
+		_, errs := catalog.probeVendors(firstCtx, vendors, true)
+		firstDone <- errs["shared"]
+	}()
+	waitForSweepWaiters(t, catalog, key, 1)
+
+	secondDone := make(chan error, 1)
+	go func() {
+		results, errs := catalog.probeVendors(context.Background(), vendors, true)
+		if len(results["shared"]) != 1 {
+			secondDone <- errors.New("shared refresh result missing")
+			return
+		}
+		secondDone <- errs["shared"]
+	}()
+	waitForSweepWaiters(t, catalog, key, 2)
+
+	cancelFirst()
+	if err := <-firstDone; !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter error = %v, want context.Canceled", err)
+	}
+	close(release)
+	if err := <-secondDone; err != nil {
+		t.Fatalf("remaining waiter failed: %v", err)
+	}
+	if got := vendor.calls.Load(); got != 1 {
+		t.Fatalf("upstream calls = %d, want 1", got)
+	}
+}
+
+func TestProbeConcurrencyLimitIsSharedAcrossSweeps(t *testing.T) {
+	const perSweep = 4
+	release := make(chan struct{})
+	started := make(chan string, 2*perSweep)
+	tracker := &sweepTracker{}
+	cachedVendors := make([]core.Vendor, 0, perSweep)
+	for i := 0; i < perSweep; i++ {
+		id := "cached-" + string(rune('a'+i))
+		cachedVendors = append(cachedVendors, &sweepVendor{
+			Meta:    core.Meta{VendorID: id, VendorName: id, VendorRegion: "cn"},
+			models:  modelsOf(id, 1),
+			tracker: tracker,
+			started: started,
+			release: release,
+		})
+	}
+	forcedVendors := make([]core.Vendor, 0, perSweep)
+	for i := 0; i < perSweep; i++ {
+		id := "forced-" + string(rune('a'+i))
+		forcedVendors = append(forcedVendors, &sweepVendor{
+			Meta:    core.Meta{VendorID: id, VendorName: id, VendorRegion: "cn"},
+			models:  modelsOf(id, 1),
+			tracker: tracker,
+			started: started,
+			release: release,
+		})
+	}
+	catalog := newSweepCatalog(t, append(cachedVendors, forcedVendors...)...)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		catalog.probeVendors(context.Background(), cachedVendors, false)
+	}()
+	go func() {
+		defer wg.Done()
+		catalog.probeVendors(context.Background(), forcedVendors, true)
+	}()
+
+	for i := 0; i < modelSweepConcurrency; i++ {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			close(release)
+			wg.Wait()
+			t.Fatal("timed out waiting for the global probe slots to fill")
+		}
+	}
+	select {
+	case vendorID := <-started:
+		close(release)
+		wg.Wait()
+		t.Fatalf("vendor %s exceeded the shared concurrency limit of %d", vendorID, modelSweepConcurrency)
+	case <-time.After(25 * time.Millisecond):
+	}
+	if got := tracker.max.Load(); got != modelSweepConcurrency {
+		close(release)
+		wg.Wait()
+		t.Fatalf("maximum in-flight probes = %d, want %d", got, modelSweepConcurrency)
+	}
+	close(release)
+	wg.Wait()
+}
+
+func waitForSweepWaiters(t *testing.T, catalog *Catalog, key string, want int) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		catalog.sweepMu.Lock()
+		flight := catalog.sweeps[key]
+		waiters := 0
+		if flight != nil {
+			waiters = flight.waiters
+		}
+		catalog.sweepMu.Unlock()
+		if waiters == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("sweep waiters did not reach %d", want)
 }

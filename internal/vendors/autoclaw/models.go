@@ -6,8 +6,7 @@ package autoclaw
 //   - global：GET {base}/autoclaw-proxy/proxy/autoclaw-model-config（实时目录，
 //     含 contextWindow / maxTokens / reasoning 等元数据）；
 //   - cn：同一条 /autoclaw-proxy/proxy/autoclaw-model-config 挂在 cn 基址下
-//     （2026-11-04 实测返回 200 + 5 个模型，与 global 同构），实时拉取；仅在
-//     实时失败时回退上一次成功落盘的目录快照。
+//     （2026-11-04 实测返回 200 + 5 个模型，与 global 同构），实时拉取。
 //
 // 探测需要一把有效凭证；探测失败返回空清单而不是编造清单。
 
@@ -20,7 +19,6 @@ import (
 	"strings"
 	"time"
 
-	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 )
@@ -89,9 +87,7 @@ func (p modelConfigPayload) entries() []modelConfigEntry {
 // /autoclaw-proxy/proxy/autoclaw-model-config（挂在各自区域基址下）。
 // 2026-11-04 实测：国内版该接口返回 200 + 5 个模型，与 global 响应同构
 // （contextWindow/maxTokens/reasoning/input/creditConsumptionLevel 齐全）。
-// 静态表只在实时拉取失败时兜底，避免上游目录接口抖动时整片空清单
-// 被宿主当成「该凭证没有模型」而淘汰。
-func FetchModels(ctx context.Context, baseURL string, token string, region Region) ([]Model, error) {
+func FetchModels(ctx context.Context, baseURL string, token string, _ Region) ([]Model, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("access token is required to list models")
 	}
@@ -100,19 +96,8 @@ func FetchModels(ctx context.Context, baseURL string, token string, region Regio
 	}
 	models, errModels := fetchModelConfig(ctx, baseURL, token)
 	if errModels != nil {
-		// 实时失败：只有**瞬时**故障才用落盘快照兜底。
-		// 凭证失效/额度耗尽这类确定结论必须原样上报——宿主据此淘汰坏凭证，
-		// 拿旧清单顶上去会让控制台一直显示一个已经不能用的账号。
-		if core.IsDefinitiveFailure(errModels) {
-			return nil, errModels
-		}
-		var cached []Model
-		if catalog.Load(catalogVendor, &cached) && len(cached) > 0 {
-			return cached, nil
-		}
 		return nil, errModels
 	}
-	catalog.Save(catalogVendor, models)
 	return models, nil
 }
 
@@ -178,6 +163,9 @@ func fetchModelConfig(ctx context.Context, baseURL, token string) ([]Model, erro
 			Credits:         levelText(entry.CreditConsumptionLevel),
 		})
 	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("model config contained no usable entries")
+	}
 	return out, nil
 }
 
@@ -210,9 +198,6 @@ func modelAcceptsImages(input []string) bool {
 	}
 	return false
 }
-
-// catalogVendor 是落盘快照的键。
-const catalogVendor = "autoclaw"
 
 // RefreshTokenResult 是一次 token 刷新的结果。
 type RefreshTokenResult struct {

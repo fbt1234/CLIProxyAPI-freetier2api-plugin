@@ -5,18 +5,17 @@
 - `pluginabi/types.go` 对齐宿主 `sdk/pluginabi/types.go`；
 - `pluginapi/types.go` 对齐宿主 `sdk/pluginapi/types.go`。
 
-**当前对齐版本：CLIProxyAPI v8.1.8（`SchemaVersion = 11`，ABI 仍为 1）。**
+**当前对齐版本：CLIProxyAPI v8.1.27（`SchemaVersion = 13`，ABI 仍为 1）。**
 
-v8.1.8 把契约升到 11，新增的都是 **scheduler 插件侧**的能力：
+v8.1.27 把契约升到 13，新增能力包括：
 
-- `Capabilities.SchedulerPickCancel`：调度插件可订阅 `scheduler.pick.cancel` 推送，
-  请求上下文被取消时宿主主动通知，不必再阻塞等 `scheduler.pick` 返回
-- `scheduler.pick` 请求新增 `host_callback_id`，配合 `host.context.done` /
-  `host.context.wait` 两个宿主回调，让插件观察请求是否已取消或超时
-- 新增类型：`SchedulerPickCancelRequest`、`HostContextDone/WaitRequest|Response`
+- schema 12：Responses compaction 插件接口，以及 `model.route` 的 `alt` 路由提示
+- schema 13：响应拦截器与流式分片拦截器可选择不接收重复的大请求体
+- `supports_decisions` 模型元数据和执行器用量测量值（`UsageMeasurement`）
 
-本插件不实现 `SchedulerPick`，也未声明 `SchedulerPickCancel`，因此这些能力只做契约
-同步、不参与运行；协商逻辑仍是 `min(宿主版本, 11)`，老宿主照旧降级到 10/8/6。
+本插件未声明 compaction、openai-decisions 或请求体省略能力，因此这些新能力只同步
+契约类型、不改变运行行为；`UsageMeasurements` 可供后续报告上游真实计费使用。
+schema 协商为 `min(宿主版本, 13)`，老宿主照旧按其版本降级。
 
 v8.1.4 起 `Capabilities` 多了一个 `ExecutorAuthProviders []string`（宿主把 Home 选中的
 凭证透传给插件 Executor，见宿主 `internal/pluginhost/executor_route.go`）。本插件的凭证
@@ -48,7 +47,8 @@ v8.1.4 起 `Capabilities` 多了一个 `ExecutorAuthProviders []string`（宿主
 `plugin.reconfigure` 里送的 `schema_version` 降级，跨版本分发同一份 `.so` 才不会
 在老宿主上直接加载失败。
 
-新增能力（v7 omit_body、v8 裸 body 补丁、v9 多供应商模型、v10 多 auth 标识）目前
+新增能力（v7 omit_body、v8 裸 body 补丁、v9 多供应商模型、v10 多 auth 标识、
+v11 scheduler 取消通知、v12 compaction、v13 请求体省略）目前
 **一项都没声明**：本插件是单 provider + executor 架构，请求体改写发生在各供应商的
 executor 里（别名→官方模型名按供应商各自规则），宿主侧的 body 补丁钩子拿不到这份
 规则，声明了也用不上。要声明前先确认 `internal/app/schema_negotiation_test.go`

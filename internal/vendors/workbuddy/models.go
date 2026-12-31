@@ -20,11 +20,13 @@ type modelCacheEntry struct {
 	models    []ModelInfo
 	fetchedAt time.Time
 	lastFail  time.Time
+	lastErr   error
 }
 
-// 缓存窗口。与上游的探测代价匹配：清单变化很慢，但失败后要尽快允许重试。
+// Match the console catalog freshness window so WorkBuddy does not keep a
+// locally cached model list longer than other providers.
 const (
-	modelCacheTTL        = time.Hour
+	modelCacheTTL        = 3 * time.Minute
 	modelCacheFailWindow = 5 * time.Minute
 )
 
@@ -215,8 +217,8 @@ func nonChatModel(entry dynModelEntry) bool {
 
 // FetchModels 返回某个域的模型清单。
 //
-// 失败时返回缓存（哪怕已过期）而不是错误：上游偶发抖动不该让整个模型列表消失。
-// 从未成功过则返回错误，由调用方决定是否暴露给用户。
+// A recent upstream failure is returned during the cooldown rather than
+// disguising a stale catalog as a successful refresh.
 func (c *Client) FetchModels(region Region) ([]ModelInfo, error) {
 	rt := c.rt
 	rt.modelMu.Lock()
@@ -227,9 +229,12 @@ func (c *Client) FetchModels(region Region) ([]ModelInfo, error) {
 		if time.Since(entry.fetchedAt) < modelCacheTTL {
 			return rt.filterBlockedModels(region, entry.models), nil
 		}
-		// 失败冷却期内不重复打上游。
+		// Do not retry repeatedly, but also do not report the expired cache as live.
 		if time.Since(entry.lastFail) < modelCacheFailWindow {
-			return rt.filterBlockedModels(region, entry.models), nil
+			if entry.lastErr != nil {
+				return nil, entry.lastErr
+			}
+			return nil, fmt.Errorf("recent upstream model catalog refresh failed for %s", region)
 		}
 	}
 
@@ -238,14 +243,9 @@ func (c *Client) FetchModels(region Region) ([]ModelInfo, error) {
 		rt.modelMu.Lock()
 		cached := rt.modelCache[region]
 		cached.lastFail = time.Now()
-		if len(cached.models) == 0 {
-			cached.models = entry.models
-		}
+		cached.lastErr = errFetch
 		rt.modelCache[region] = cached
 		rt.modelMu.Unlock()
-		if len(cached.models) > 0 {
-			return rt.filterBlockedModels(region, cached.models), nil
-		}
 		return nil, errFetch
 	}
 
@@ -267,6 +267,7 @@ func (c *Client) FetchModelsForce(region Region) ([]ModelInfo, error) {
 		rt.modelMu.Lock()
 		cached := rt.modelCache[region]
 		cached.lastFail = time.Now()
+		cached.lastErr = errFetch
 		rt.modelCache[region] = cached
 		rt.modelMu.Unlock()
 		return nil, errFetch

@@ -14,7 +14,7 @@
       td.appendChild(span);
       return td;
     } },
-    { key: "credits", header: t("费用倍率"), cell: modelCreditsCell },
+    { key: "credits", header: t("计费信息"), cell: modelCreditsCell },
     { key: "context", header: t("上下文"), cell: function (m) {
       return el("td", m.context_length ? formatTokens(m.context_length) : "—");
     } },
@@ -44,6 +44,7 @@
   var selectedModels = {};
   var columnPrefs = readColumnPrefs();
   var creditsSortOrder = null; // null | "asc" | "desc"
+  var activeModelVendor = "";
 
   function readColumnPrefs() {
     try {
@@ -96,10 +97,58 @@
     renderModels();
   }
 
+  function modelVendorKey(model) {
+    return String(model.vendor_id || "") + "|" + String(model.realm || "");
+  }
+
+  function renderModelVendorFilter() {
+    var host = document.getElementById("modelVendorFilter");
+    if (!host) return;
+    host.textContent = "";
+    var groups = {};
+    allModels.forEach(function (model) {
+      var key = modelVendorKey(model);
+      if (!groups[key]) groups[key] = { label: vendorLabel(model.vendor_id, model.realm), count: 0 };
+      groups[key].count++;
+    });
+    var keys = Object.keys(groups).sort(function (a, b) {
+      return groups[a].label.localeCompare(groups[b].label);
+    });
+    if (activeModelVendor && !Object.prototype.hasOwnProperty.call(groups, activeModelVendor)) {
+      activeModelVendor = "";
+    }
+    host.hidden = keys.length < 2;
+    if (host.hidden) {
+      activeModelVendor = "";
+      return;
+    }
+
+    function addTab(key, label, count) {
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "model-vendor-tab" + (activeModelVendor === key ? " is-active" : "");
+      button.setAttribute("aria-pressed", activeModelVendor === key ? "true" : "false");
+      button.appendChild(document.createTextNode(label));
+      var badge = el("span", count, "model-vendor-count");
+      button.appendChild(badge);
+      button.addEventListener("click", function () {
+        activeModelVendor = key;
+        renderModels();
+      });
+      host.appendChild(button);
+    }
+
+    addTab("", t("全部渠道"), allModels.length);
+    keys.forEach(function (key) {
+      addTab(key, groups[key].label, groups[key].count);
+    });
+  }
+
   function renderModels() {
     var host = document.getElementById("models");
     host.textContent = "";
     var filter = (document.getElementById("modelFilter").value || "").trim().toLowerCase();
+    renderModelVendorFilter();
     // 勾选集合按**全部模型**对齐：已下线的模型不该留着勾选状态，
     // 否则下一次批量操作会把一个不存在的 ID 发给后端。
     var present = {};
@@ -108,10 +157,13 @@
       if (!present[key]) delete selectedModels[key];
     });
     var list = allModels.filter(function (m) {
+      if (activeModelVendor && modelVendorKey(m) !== activeModelVendor) return false;
       if (!filter) return true;
       var vendor = vendorLabel(m.vendor_id, m.realm);
       var bareID = String(m.id || "");
-      var text = (bareID + " " + String(m.name || "") + " " + String(m.alias || "") + " " + vendor).toLowerCase();
+      var billing = formatCredits(m.credits);
+      var text = (bareID + " " + String(m.name || "") + " " + String(m.alias || "") + " " +
+        vendor + " " + String(m.credits || "") + " " + billing).toLowerCase();
       return text.indexOf(filter) >= 0;
     });
 
@@ -152,15 +204,23 @@
     });
     // 计数与账号表同一口径：有筛选时给「可见 / 总数」，无筛选时只给总数。
     // 这里是 modelCount 的唯一写入点——调用方再写一次会覆盖成总数。
+    var filtered = !!filter || !!activeModelVendor;
     setText("modelCount", allModels.length
-      ? t("（") + (filter ? list.length + " / " + allModels.length : allModels.length) + t("）")
+      ? t("（") + (filtered ? list.length + " / " + allModels.length : allModels.length) + t("）")
       : "");
 
     // 没有模型时只留一行提示，不要渲染一张全是 "—" 的空表。
     if (!list.length) {
-      host.appendChild(el("div", allModels.length
-        ? t("没有匹配「") + filter + t("」的模型。")
-        : t("暂无模型清单，正在从上游获取…"), "muted"));
+      var emptyMessage = !allModels.length
+        ? t("暂无模型清单，正在从上游获取…")
+        : (filter
+          ? t("没有匹配「") + filter + t("」的模型。")
+          : t("该渠道暂无模型。"));
+      var emptyState = el("div", emptyMessage,
+        "model-empty-state" + (allModels.length ? " is-filtered" : ""));
+      emptyState.setAttribute("role", "status");
+      host.appendChild(emptyState);
+      syncModelActions();
       return;
     }
     var columns = visibleColumns();
@@ -171,7 +231,7 @@
       var th = el("th", null, "col-" + col.key);
       if (col.key === "credits") {
         th.className += " sortable";
-        th.title = t("点击按费用倍率排序（从低到高 / 从高到低 / 恢复默认）");
+        th.title = t("点击按计费倍率排序（从低到高 / 从高到低 / 恢复默认）");
         var wrap = el("span", null, "th-sort-wrap");
         wrap.appendChild(el("span", headerText));
         var arrows = el("span", null, "sort-arrows" + (creditsSortOrder ? " order-" + creditsSortOrder : ""));
@@ -203,6 +263,7 @@
     });
     host.appendChild(table);
     syncScrollHints();
+    syncModelActions();
   }
 
   // ---- 模型表的单元格 ----
@@ -220,6 +281,7 @@
     checkbox.addEventListener("change", function () {
       if (checkbox.checked) selectedModels[key] = true;
       else delete selectedModels[key];
+      syncModelActions();
     });
     cell.appendChild(checkbox);
     return cell;
@@ -234,25 +296,28 @@
     return cellWith(pill(vendor, vendorChipClass(model.vendor_id, vendor)));
   }
 
-  // formatCredits 归一化倍率样式为始终保留两位小数的 "0.50X"；剥除多余的 "credits" 字符，汉字（如 "免费" / "订阅"）保留。
+  // formatCredits 规范化上游计费信息；不把缺失值或无效数值伪装成免费。
   function formatCredits(raw) {
     var str = String(raw || "").trim();
-    if (!str) return "";
+    if (!str) return t("未知/上游未提供");
     var cleaned = str.replace(/\bcredits?\b/ig, "").replace(/^[xX]/, "").replace(/[xX]$/, "").trim();
-    var num = parseFloat(cleaned);
-    if (!isNaN(num) && isFinite(num) && /^[0-9]+(\.[0-9]+)?$/.test(cleaned) && num >= 0) {
+    if (/^[+-]?(?:nan|inf(?:inity)?)$/i.test(cleaned)) return t("未知/上游未提供");
+    if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(cleaned)) {
+      var num = Number(cleaned);
+      if (!isFinite(num) || num < 0) return t("未知/上游未提供");
+      if (num === 0) return t("免费");
       return num.toFixed(2) + "X";
     }
-    return str;
+    return t(str);
   }
 
-  // modelCreditsCell 显示上游给的额度/费用倍率（如 "0.08X"、"免费"）。
-  // 上游没提供时显示「—」：不猜值，避免把「未知」误导成「免费」。
+  // modelCreditsCell 显示上游给出的计费档位/倍率。缺失信息明确标未知，不推测价格。
   function modelCreditsCell(model) {
     var credits = formatCredits(model.credits);
-    if (!credits) return el("td", "—", "muted");
-    var cell = el("td", t(credits), "mono");
-    cell.title = t("上游计费倍率：") + t(credits);
+    var isFree = credits === t("免费");
+    var isUnknown = credits === t("未知/上游未提供");
+    var cell = el("td", credits, isFree ? "credit-free" : (isUnknown ? "credit-unknown" : "mono"));
+    cell.title = isUnknown ? t("上游未提供计费信息") : t("上游计费信息：") + credits;
     return cell;
   }
 
@@ -295,8 +360,7 @@
     return Object.keys(selectedModels);
   }
 
-  // setAllModelsSelected 勾选/取消**当前可见**的模型（与账号表同一语义）。
-  // 被筛选隐藏的行不动它们的勾选：筛选只决定看得见哪些行。
+  // 全选只作用于当前可见模型；清空会一并移除被筛选隐藏模型的勾选。
   function setAllModelsSelected(selected) {
     Array.prototype.forEach.call(
       document.querySelectorAll("#models input[type=checkbox][data-model-id]"),
@@ -306,6 +370,19 @@
         if (selected) selectedModels[key] = true;
         else delete selectedModels[key];
       });
+    if (!selected) {
+      Object.keys(selectedModels).forEach(function (key) { delete selectedModels[key]; });
+    }
+    syncModelActions();
+  }
+
+  function syncModelActions() {
+    var count = selectedModelIDs().length;
+    setText("modelSelectionCount", count ? t("已选 ") + count : t("未选择模型"));
+    ["btnDisableModels", "btnEnableModels"].forEach(function (id) {
+      var button = document.getElementById(id);
+      if (button) button.disabled = count === 0;
+    });
   }
 
   // toggleModels 批量禁用/启用选中的模型。
@@ -384,8 +461,25 @@
 
   // modelsLoaded 标记是否已尝试过拉取，避免自动刷新与手动刷新互相触发。
   var modelsLoaded = false;
-  // modelsPollLeft 是等待后端补探测完成的剩余轮询次数。
-  var modelsPollLeft = 2;
+  var modelsPollTimer = null;
+  var modelsPollDelay = 3000;
+
+  function scheduleModelsPoll() {
+    if (modelsPollTimer !== null) return;
+    modelsPollTimer = setTimeout(function () {
+      modelsPollTimer = null;
+      loadModels(false);
+    }, modelsPollDelay);
+    modelsPollDelay = Math.min(modelsPollDelay * 2, 30000);
+  }
+
+  function stopModelsPoll() {
+    if (modelsPollTimer !== null) {
+      clearTimeout(modelsPollTimer);
+      modelsPollTimer = null;
+    }
+    modelsPollDelay = 3000;
+  }
 
   // loadModels 读取模型清单；本地缓存为空时自动触发一次上游刷新。
   //
@@ -395,16 +489,23 @@
     api("GET", "/models").then(function (data) {
       if (!data) return;
       allModels = (data && data.models) || [];
+      var probeStatus = document.getElementById("modelProbeStatus");
+      if (probeStatus) {
+        probeStatus.hidden = !(data.pending_probes > 0);
+        probeStatus.textContent = data.pending_probes > 0
+          ? t("仍有 ") + data.pending_probes + t(" 个供应商正在探测模型，当前列表可能不完整。")
+          : "";
+      }
       // renderModels 负责计数文案，这里不再写一次（旧实现会把「可见 / 总数」
       // 覆盖成总数，筛选时计数看起来像没生效）。
       renderModels();
-      // 后端仍在为缺缓存的供应商补探测：最多等二轮（约 6 秒）再收手，
-      // 避免页面停在「少了几家」的半成品状态，也不会无限轮询。
-      if (data && data.pending_probes && modelsPollLeft > 0) {
-        modelsPollLeft--;
-        setTimeout(function () { loadModels(false); }, 3000);
+      // 持续显示真实探测状态；退避到最长 30 秒，避免长时间探测时状态过期，
+      // 同时控制后台轮询频率。
+      if (data && data.pending_probes) {
+        scheduleModelsPoll();
         return;
       }
+      stopModelsPoll();
       if (allModels.length || !autoRefresh || modelsLoaded) return;
       modelsLoaded = true;
       // 缓存为空：自动从上游拉一次（只做一次，避免失败时反复打上游）。
@@ -419,9 +520,14 @@
   // 完全不同，藏进日志等于让用户自己猜。
   function refreshModels(quiet) {
     var btn = document.getElementById("btnLoadModels");
-    if (btn) btn.disabled = true;
+    var btnLabel = btn ? btn.textContent : "";
+    if (btn) {
+      btn.disabled = true;
+      btn.setAttribute("aria-busy", "true");
+      btn.textContent = t("正在读取模型清单…");
+    }
     modelsLoaded = true;        // 已手动刷新，不再触发首屏自动刷新
-    modelsPollLeft = 2;
+    stopModelsPoll();
     if (!quiet) banner("ok", t("正在从上游拉取模型清单…"), 0);
     api("POST", "/models/refresh", {}).then(function (data) {
       var count = (data && data.models) || 0;
@@ -432,6 +538,11 @@
       return loadModels(false);
     }).catch(function (err) {
       if (!quiet) banner("err", t("从上游刷新失败：") + err.message, 10000);
-    }).then(function () { if (btn) btn.disabled = false; });
+    }).then(function () {
+      if (!btn) return;
+      btn.disabled = false;
+      btn.removeAttribute("aria-busy");
+      btn.textContent = btnLabel;
+    });
   }
 

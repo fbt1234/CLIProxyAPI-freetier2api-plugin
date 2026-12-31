@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"freetier2api-plugin/internal/core"
@@ -32,6 +33,9 @@ type Pool struct {
 	// N 次宿主 RPC（见 authjson_cache.go）。
 	authJSON *authJSONCache
 }
+
+// poolLoadConcurrency bounds independent credential reads without spawning one worker per account.
+const poolLoadConcurrency = 6
 
 // NewPool 构造账号池。
 func NewPool(registry *core.Registry, resolve Resolver) *Pool {
@@ -95,6 +99,15 @@ type Failure struct {
 	Message string
 }
 
+type accountLoadResult struct {
+	raw        []byte
+	filePath   string
+	okRaw      bool
+	credential *core.Credential
+	vendor     core.Vendor
+	err        error
+}
+
 // Options 控制账号筛选。
 //
 // EnabledRealms 直接给域列表而不是判定闭包：realm 过滤的语义只有一处实现
@@ -107,7 +120,7 @@ type Options struct {
 	IncludeDisabled bool
 }
 
-// Load 返回可用账号与失败条目；按 credential FileID 去重。
+// Load 有界并发加载凭证，再按宿主顺序过滤、去重并返回可用账号与失败条目。
 func (p *Pool) Load(ctx context.Context, callbackID string, opts Options) ([]Account, []Failure) {
 	entries, errList := hostbridge.ListAuths(ctx, callbackID, p.Registry)
 	if errList != nil {
@@ -119,10 +132,7 @@ func (p *Pool) Load(ctx context.Context, callbackID string, opts Options) ([]Acc
 			wanted[trimmed] = true
 		}
 	}
-	accounts := make([]Account, 0, len(entries))
-	failures := make([]Failure, 0)
-	seen := map[string]bool{}
-	vendorCounts := map[string]int{}
+	candidates := make([]core.HostAuth, 0, len(entries))
 	for _, entry := range entries {
 		if !opts.IncludeDisabled && !entry.Usable() {
 			continue
@@ -130,35 +140,67 @@ func (p *Pool) Load(ctx context.Context, callbackID string, opts Options) ([]Acc
 		if len(wanted) > 0 && !wanted[entry.ID] && !wanted[entry.Name] && !wanted[entry.AuthIndex] {
 			continue
 		}
-		raw, filePath, okRaw := p.loadAuthJSON(ctx, callbackID, entry)
-		if !okRaw || len(raw) == 0 {
+		candidates = append(candidates, entry)
+	}
+
+	results := make([]accountLoadResult, len(candidates))
+	workers := min(poolLoadConcurrency, len(candidates))
+	jobs := make(chan int, workers)
+	var waitGroup sync.WaitGroup
+	for range workers {
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			for index := range jobs {
+				entry := candidates[index]
+				raw, filePath, okRaw := p.loadAuthJSON(ctx, callbackID, entry)
+				result := accountLoadResult{raw: raw, filePath: filePath, okRaw: okRaw}
+				if okRaw && len(raw) > 0 {
+					result.credential, result.vendor, result.err = p.Resolve(ctx, callbackID, raw, hostbridge.AccountIdentity(entry), nil)
+				}
+				results[index] = result
+			}
+		}()
+	}
+	for index := range candidates {
+		jobs <- index
+	}
+	close(jobs)
+	waitGroup.Wait()
+
+	accounts := make([]Account, 0, len(results))
+	failures := make([]Failure, 0)
+	seen := map[string]bool{}
+	vendorCounts := map[string]int{}
+	for index, result := range results {
+		entry := candidates[index]
+		if !result.okRaw || len(result.raw) == 0 {
 			failures = append(failures, Failure{Entry: entry, Message: "凭证读取失败"})
 			continue
 		}
-		credential, vendor, errResolve := p.Resolve(ctx, callbackID, raw, hostbridge.AccountIdentity(entry), nil)
-		if errResolve != nil {
-			failures = append(failures, Failure{Entry: entry, Message: "凭证解析失败: " + errResolve.Error()})
+		if result.err != nil {
+			failures = append(failures, Failure{Entry: entry, Message: "凭证解析失败: " + result.err.Error()})
 			continue
 		}
-		if !core.RealmEnabled(opts.EnabledRealms, vendor.Region()) {
+		if !core.RealmEnabled(opts.EnabledRealms, result.vendor.Region()) {
 			continue
 		}
-		uid := credential.FileIDValue()
+		uid := result.credential.FileIDValue()
 		if uid != "" {
 			if seen[uid] {
 				continue
 			}
 			seen[uid] = true
 		}
-		if core.MaxAccountsPerVendor > 0 && vendorCounts[vendor.ID()] >= core.MaxAccountsPerVendor {
+		if core.MaxAccountsPerVendor > 0 && vendorCounts[result.vendor.ID()] >= core.MaxAccountsPerVendor {
 			failures = append(failures, Failure{Entry: entry, Message: fmt.Sprintf("超过单供应商 %d 个账号上限", core.MaxAccountsPerVendor)})
 			continue
 		}
-		account := Account{Entry: entry, Credential: credential, Vendor: vendor, RawJSON: raw, FilePath: filePath}
+		account := Account{Entry: entry, Credential: result.credential, Vendor: result.vendor, RawJSON: result.raw, FilePath: result.filePath}
 		if opts.Filter != nil && !opts.Filter(account) {
 			continue
 		}
-		vendorCounts[vendor.ID()]++
+		vendorCounts[result.vendor.ID()]++
 		accounts = append(accounts, account)
 	}
 	return accounts, failures

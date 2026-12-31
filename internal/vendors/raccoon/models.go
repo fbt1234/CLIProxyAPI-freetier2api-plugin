@@ -9,8 +9,6 @@ package raccoon
 // display_description 才是营销文案；context_window / max_tokens 可能是
 // 字符串或数字，也可能嵌在 params 里（两处都认）；同名首次出现者胜；
 // visible 缺省 true。
-//
-// 目录拉不到时回落到静态单条（DefaultConfigName），保证 /v1/models 不空表。
 
 import (
 	"context"
@@ -314,17 +312,4 @@ func supportsImageTags(tags []string) bool {
 		}
 	}
 	return false
-}
-
-// StaticFallbackModels 是目录拉不到时的兜底单条（保证 /v1/models 不空表）。
-func StaticFallbackModels() []Model {
-	return []Model{{
-		ID:              DefaultConfigName,
-		Name:            "Raccoon Chat",
-		Description:     "小浣熊默认模型（目录拉取失败时的兜底）",
-		ContextWindow:   180000,
-		MaxOutputTokens: 80000,
-		IsReasoning:     true,
-		SupportsTools:   true,
-	}}
 }

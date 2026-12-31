@@ -1,6 +1,6 @@
 # FreeTier 2API Plugin
 
-[![Go Version](https://img.shields.io/badge/Go-1.22+-00ADD8?style=flat&logo=go)](https://go.dev/)
+[![Go Version](https://img.shields.io/badge/Go-1.26.10-00ADD8?style=flat&logo=go)](https://go.dev/)
 [![CLIProxyAPI](https://img.shields.io/badge/CLIProxyAPI-Plugin-2496ED?style=flat)](https://github.com/router-for-me/CLIProxyAPI)
 [![License](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -19,8 +19,10 @@
 ## 功能特性
 
 - 复用宿主 Anthropic `/v1/messages`、OpenAI `/v1/chat/completions` 与 OpenAI `/v1/responses` 接口，无需额外部署独立网关
-- 支持 8 大体系共 14 个国内外免费额度供应商实例（AutoClaw 国内/国际与小浣熊已接入），凭证严格按供应商隔离，账号数量不设上限
-- 模型清单动态探测、自定义模型别名与跨供应商同名模型自动负载均衡/故障转移
+- CPA 插件 ABI/API 契约同步至 v8.1.27（Schema 13）；注册时按宿主版本协商，保留旧 schema 的降级路径
+- 支持 9 个供应商体系、15 个国内外免费额度供应商实例（AutoClaw 国内/国际与小浣熊已接入），凭证严格按供应商隔离，账号数量不设上限
+- 所有渠道的模型清单均从上游动态获取，不展示本地编造的模型；上游不可用时明确报错，手动刷新直连上游，自定义模型别名与跨供应商同名模型自动负载均衡/故障转移
+- 控制台计费信息仅显示渠道模型目录提供的真实倍率/档位；零倍率标为免费，未提供的标为未知。模型目录自动复用 3 分钟，手动刷新直连上游，不用额度接口推算价格
 - 内嵌单页 Web 控制台：OAuth 设备授权 / 本地回调粘贴 / API Key 添加账号、账号别名、批量启停删除、额度可视化、签到、模型启停与设置（任务中心与运行日志页已移除，日志统一走宿主官方页）
 - 控制台账号视图按渠道分页（全部 / 各供应商，带账号数），行高压到约 34px，11 个账号一屏看完不用滚动；按钮按语义分组，窄屏排成两列网格，不会被压到比文字还窄
 - 请求体原样透传：不注入、不替换、不追加任何提示词，也不改写 `system` / `tools` / 采样参数
@@ -74,7 +76,7 @@ plugins:
 
 ### 方式三：源码编译
 
-需 Go 1.22+ 与 C 编译器（启用 `CGO_ENABLED=1`），或直接使用仓库内置的 Docker 构建脚本（基于 `golang:1.24` Debian glibc 镜像）：
+CPA v8.1.27 的插件宿主使用 Go 1.26.10；Go 动态插件需用匹配的 Go 工具链构建。需 Go 1.26.10 与 C 编译器（启用 `CGO_ENABLED=1`），或使用仓库内置的 Docker 构建脚本（`golang:1.26.10` Debian glibc 镜像）：
 
 ```bash
 git clone https://github.com/cxy2730/CLIProxyAPI-freetier2api-plugin.git

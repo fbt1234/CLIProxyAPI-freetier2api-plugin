@@ -353,6 +353,38 @@ func TestCacheProbedModelsPersistsOnlyOnChange(t *testing.T) {
 	}
 }
 
+// TestCacheProbedModelsPersistsCapabilityChanges verifies changed upstream metadata
+// survives restart even when the model ID and token limits stay the same.
+func TestCacheProbedModelsPersistsCapabilityChanges(t *testing.T) {
+	manager := newTestCatalog(t)
+	manager.CacheProbedModels("workbuddycn", []pluginapi.ModelInfo{{ID: "reasoning-model"}})
+
+	manager.CacheProbedModels("workbuddycn", []pluginapi.ModelInfo{{
+		ID:          "reasoning-model",
+		Description: "Updated model metadata",
+		Thinking: &pluginapi.ThinkingSupport{
+			DynamicAllowed: true,
+			ZeroAllowed:    true,
+		},
+	}})
+	snapshot := manager.store.Snapshot()
+	if len(snapshot.Models) != 1 {
+		t.Fatalf("state models = %+v, want one model", snapshot.Models)
+	}
+	cached := snapshot.Models[0]
+	if cached.Description != "Updated model metadata" || !cached.DynamicAllowed || !cached.CanDisableThink {
+		t.Fatalf("updated metadata was not persisted: %+v", cached)
+	}
+
+	restored := NewCatalog(manager.store, manager.registry)
+	restored.LoadCachedState(snapshot.Models)
+	models := restored.Registered("workbuddycn")
+	if len(models) != 1 || models[0].Thinking == nil ||
+		!models[0].Thinking.DynamicAllowed || !models[0].Thinking.ZeroAllowed {
+		t.Fatalf("thinking capabilities were not restored: %+v", models)
+	}
+}
+
 // TestCreditsFollowProbeAndSurviveRestart 锁定「费用倍率」的两条不变量：
 //
 //  1. 倍率与模型清单是同一次探测的产物，必须一起落盘；

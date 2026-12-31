@@ -28,6 +28,12 @@ func installFakeUpstream(t *testing.T, sseBody string) {
 	host := testhost.New()
 	host.SetUpstream(func(method, url, body string) testhost.UpstreamResponse {
 		switch {
+		case strings.Contains(url, minimaxcode.EpConfig):
+			return testhost.UpstreamResponse{
+				Status: 200,
+				Header: map[string][]string{"Content-Type": {"application/json"}},
+				Body:   `{"models":[{"model_id":"MiniMax-M3.1-Flash","display_name":"M3.1-Flash","supported_variants":["thinking"]}]}`,
+			}
 		case strings.Contains(url, "/message"):
 			return testhost.UpstreamResponse{
 				Status: 200,

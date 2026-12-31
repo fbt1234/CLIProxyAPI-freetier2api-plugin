@@ -121,6 +121,26 @@ func TestPageReportsErrorsOnce(t *testing.T) {
 	}
 }
 
+func TestConsoleLanguageFollowsCPAWithoutLocalSwitcher(t *testing.T) {
+	page := Page("/plugins/freetier")
+	start := strings.Index(page, "<header>")
+	end := strings.Index(page, "</header>")
+	if start < 0 || end <= start {
+		t.Fatal("控制台 header 缺失")
+	}
+	if strings.Contains(strings.ToLower(page[start:end]), "<select") {
+		t.Fatal("语言选择由 CPA 面板控制，不应在插件页 header 添加独立选择器")
+	}
+	for _, literal := range []string{
+		`return String(doc.documentElement.lang || "");`,
+		"var value = parentLanguage() || storedLanguage();",
+	} {
+		if !strings.Contains(page, literal) {
+			t.Fatalf("页面未按 CPA 面板语言状态自动切换：缺少 %q", literal)
+		}
+	}
+}
+
 // firstNonEmptyLine 返回内容里第一行非空文本（去掉首尾空白）。
 func firstNonEmptyLine(content string) string {
 	for _, line := range strings.Split(content, "\n") {

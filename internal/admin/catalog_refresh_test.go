@@ -54,15 +54,21 @@ func TestProbeModelsForcePrefersRefresher(t *testing.T) {
 	}
 }
 
-// TestEnsureModelsAlwaysRefreshes 验证控制台清单实时性：保鲜期为 0，每次
-// 打开模型页都重新向上游要一份目录（失败重试另有冷却）。
-func TestEnsureModelsRefreshesStaleCache(t *testing.T) {
+// TestEnsureModelsRespectsFreshnessTTL verifies that the page reuses a fresh
+// catalog and refreshes it once the cache has expired.
+func TestEnsureModelsRespectsFreshnessTTL(t *testing.T) {
 	vendor := &refreshingVendor{
 		fakeVendor: fakeVendor{Meta: core.Meta{VendorID: "workbuddycn", VendorName: "WB", VendorRegion: "cn"}},
 		models:     []pluginapi.ModelInfo{{ID: "hy4flash-free"}},
 	}
 	catalog := newTestCatalog(t)
 	catalog.CacheProbedModels("workbuddycn", vendor.models)
+
+	catalog.EnsureModels(vendor)
+	if got := vendor.refreshCalls.Load(); got != 0 {
+		t.Fatalf("fresh cache should not refresh upstream, got %d calls", got)
+	}
+
 	catalog.mu.Lock()
 	entry := catalog.cached["workbuddycn"]
 	entry.fetchedAt = time.Now().Add(-modelProbeStaleTTL - time.Minute)
@@ -77,15 +83,11 @@ func TestEnsureModelsRefreshesStaleCache(t *testing.T) {
 	if vendor.refreshCalls.Load() == 0 {
 		t.Fatal("缓存过期后 EnsureModels 应触发 RefreshModels")
 	}
+	catalog.WaitProbes(time.Second)
 
-	// 保鲜期为 0：再次打开页面应再次探测。
 	before := vendor.refreshCalls.Load()
 	catalog.EnsureModels(vendor)
-	deadline = time.Now().Add(2 * time.Second)
-	for vendor.refreshCalls.Load() == before && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if vendor.refreshCalls.Load() == before {
-		t.Fatalf("保鲜期为 0 时应每次重新探测：before=%d after=%d", before, vendor.refreshCalls.Load())
+	if got := vendor.refreshCalls.Load(); got != before {
+		t.Fatalf("fresh cache should reuse the last refresh, before=%d after=%d", before, got)
 	}
 }

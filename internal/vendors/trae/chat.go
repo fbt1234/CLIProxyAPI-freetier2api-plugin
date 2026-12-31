@@ -267,6 +267,12 @@ func PrepareBody(src []byte, cfg Config, resolved ResolvedModel) ([]byte, string
 	obj["config_source"] = 1
 	delete(obj, "model")
 	delete(obj, "function")
+	if _, hasMaxTokens := obj["max_tokens"]; !hasMaxTokens {
+		if maxCompletionTokens, hasAlias := obj["max_completion_tokens"]; hasAlias {
+			obj["max_tokens"] = maxCompletionTokens
+		}
+	}
+	delete(obj, "max_completion_tokens")
 
 	// 归一化 tools 数组：OpenAI 风格的 [{type: "function", function: {...}}] 转为 Trae 扁平格式 [{name: "...", parameters: {...}}]
 	if rawTools, ok := obj["tools"].([]any); ok && len(rawTools) > 0 {

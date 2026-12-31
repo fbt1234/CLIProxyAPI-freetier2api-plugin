@@ -7,9 +7,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
-	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 )
@@ -207,9 +208,8 @@ func TestFetchQuotaUsesStandardRemainingKeys(t *testing.T) {
 
 // TestParseBuiltinModelsReadsBuiltinEnvelope 锁定内置目录的真实信封。
 //
-// 上游响应是 {"count":N,"builtinModels":[...]}，早期实现只认顶层 models[]，
-// 于是每一轮都解析失败、静默回落内置清单——控制台长期显示 4 条写死的旧模型，
-// 上下文 131072/8192 与真实值不符、图片能力与倍率全丢。
+// 上游响应是 {"count":N,"builtinModels":[...]}，旧实现只认顶层 models[]，
+// 曾导致解析失败被本地旧目录掩盖，模型能力与倍率也随之丢失。
 func TestParseBuiltinModelsReadsBuiltinEnvelope(t *testing.T) {
 	body := `{"count":3,"builtinModels":[
 	  {"model_id":"GLM-5.2","model_name":"GLM-5.2","model_desc":"Latest Flagship: Long-horizon tasks & complex projects","enable":true,"supports_images":false,
@@ -337,22 +337,6 @@ func TestAdapterModelCredits(t *testing.T) {
 	}
 }
 
-// TestModelsFallBackToSnapshot 验证内置目录不可用时用落盘快照兜底。
-//
-// 冷启动（无快照）返回空清单而不是编造模型：写死的 ID 会在上游改名后
-// 变成「选得到、请求必报错」的陷阱。
-func TestModelsFallBackToSnapshot(t *testing.T) {
-	catalog.Configure(t.TempDir())
-	if got := modelsFromCatalog(nil, errors.New("upstream down"), nil); len(got) != 0 {
-		t.Fatalf("冷启动无快照应返回空清单，实际 %+v", got)
-	}
-	catalog.Save(catalogVendor, []Model{{ID: "GLM-5.2", Name: "GLM-5.2", ContextWindow: 202752}})
-	got := modelsFromCatalog(nil, errors.New("upstream down"), nil)
-	if len(got) != 1 || got[0].ID != "GLM-5.2" {
-		t.Fatalf("快照兜底 = %+v", got)
-	}
-}
-
 // TestCanonicalizeRequestModelResolvesCase 锁定旧写法（小写）到注册 ID 的归一。
 //
 // 宿主按 ID 精确匹配，而老文档里写的是 glm-5.2；上游对大小写敏感，原样出站
@@ -387,45 +371,107 @@ func TestCanonicalizeRequestModelResolvesCase(t *testing.T) {
 	}
 }
 
-// TestModelsFromCatalogFallsBack 覆盖目录链路的降级：网络失败、非 200（由
-// fetchBuiltinCatalog 折成 error）、坏 JSON、空清单都回落落盘快照，且福利
-// 通道模型仍然并入。
-func TestModelsFromCatalogFallsBack(t *testing.T) {
-	catalog.Configure(t.TempDir())
-	catalog.Save(catalogVendor, []Model{
-		{ID: "GLM-5.2", Name: "GLM-5.2", ContextWindow: 202752},
-		{ID: "openpangu-2.0-pro", Name: "OpenPangu-2.0-Pro"},
-	})
-	benefit := []Model{{ID: "snap-chat", Name: "snap-chat", Benefit: true}}
+// TestModelsFromCatalogRejectsFallback verifies that failed or empty live
+// responses remain errors rather than being replaced with an older snapshot.
+func TestModelsFromCatalogRejectsFallback(t *testing.T) {
+	benefit := []Model{{ID: "benefit-chat", Name: "benefit-chat", Benefit: true}}
 	fallbacks := []struct {
 		name string
 		body []byte
 		err  error
 	}{
-		{name: "网络失败", err: errors.New("boom")},
-		{name: "坏 JSON", body: []byte(`{"builtinModels":`)},
-		{name: "空清单", body: []byte(`{"count":0,"builtinModels":[]}`)},
-		{name: "空响应体", body: nil},
+		{name: "upstream error", err: errors.New("upstream down")},
+		{name: "invalid JSON", body: []byte(`{"builtinModels":`)},
+		{name: "empty catalog", body: []byte(`{"count":0,"builtinModels":[]}`)},
+		{name: "empty response", body: nil},
 	}
 	for _, tc := range fallbacks {
-		models := modelsFromCatalog(tc.body, tc.err, benefit)
-		if len(models) != 3 {
-			t.Fatalf("%s: models = %d, want 3", tc.name, len(models))
-		}
-		if models[len(models)-1].ID != "snap-chat" {
-			t.Fatalf("%s: 福利模型未并入: %+v", tc.name, models)
+		models, err := modelsFromCatalog(tc.body, tc.err, benefit)
+		if err == nil || len(models) != 0 {
+			t.Fatalf("%s: models = %+v, error = %v; want error and no fallback", tc.name, models, err)
 		}
 	}
 
 	body := []byte(`{"count":1,"builtinModels":[{"model_id":"GLM-5.2","model_name":"GLM-5.2"}]}`)
-	models := modelsFromCatalog(body, nil, benefit)
-	if len(models) != 2 || models[0].ID != "GLM-5.2" || models[1].ID != "snap-chat" {
+	models, err := modelsFromCatalog(body, nil, benefit)
+	if err != nil {
+		t.Fatalf("modelsFromCatalog: %v", err)
+	}
+	if len(models) != 2 || models[0].ID != "GLM-5.2" || models[1].ID != "benefit-chat" {
 		t.Fatalf("models = %+v", models)
 	}
 	// 内置目录不带上下文/输出上限：未知就留 0，由 core 层按默认值处理，
 	// 不再从写死的表里补数字。
 	if models[0].ContextWindow != 0 {
 		t.Fatalf("上下文应为未知 0，实际 %d", models[0].ContextWindow)
+	}
+}
+
+func TestFetchModelsFetchesCatalogsInParallel(t *testing.T) {
+	started := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseRequests := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseRequests)
+	t.Cleanup(func() { hostbridge.Configure(nil) })
+
+	hostbridge.Configure(func(_ string, _ string, payload any) (json.RawMessage, error) {
+		raw, errMarshal := json.Marshal(payload)
+		if errMarshal != nil {
+			return nil, errMarshal
+		}
+		var request struct {
+			URL string `json:"url"`
+		}
+		if errUnmarshal := json.Unmarshal(raw, &request); errUnmarshal != nil {
+			return nil, errUnmarshal
+		}
+		started <- struct{}{}
+		<-release
+
+		body := `{"builtinModels":[{"model_id":"builtin-model"}]}`
+		if strings.Contains(request.URL, EpBenefitConfig) {
+			body = `{"error_code":"0000","result":{"models":[{"model_id":"benefit-model"}]}}`
+		}
+		return json.Marshal(map[string]any{
+			"StatusCode": 200,
+			"Body":       []byte(body),
+		})
+	})
+
+	type result struct {
+		models []Model
+		err    error
+	}
+	done := make(chan result, 1)
+	go func() {
+		models, errFetch := FetchModels(context.Background(), &Credential{
+			AccessKeyID:     "AK",
+			SecretAccessKey: "SK",
+		})
+		done <- result{models: models, err: errFetch}
+	}()
+
+	for range 2 {
+		select {
+		case <-started:
+		case <-time.After(time.Second):
+			releaseRequests()
+			t.Fatal("benefit and builtin catalog requests did not overlap")
+		}
+	}
+	releaseRequests()
+
+	select {
+	case got := <-done:
+		if got.err != nil {
+			t.Fatalf("FetchModels: %v", got.err)
+		}
+		if len(got.models) != 2 || got.models[0].ID != "builtin-model" || got.models[1].ID != "benefit-model" {
+			t.Fatalf("models = %+v, want builtin and benefit catalogs merged", got.models)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("FetchModels did not complete after both catalog requests returned")
 	}
 }
 

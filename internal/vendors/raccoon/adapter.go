@@ -5,7 +5,7 @@ package raccoon
 // 能力面（对齐 Agent2API 系列实测协议）：
 //   - 凭证解析与偏严归属（JWT access/refresh 对 + uid）；
 //   - chat 走 LLM 网关（OpenAI 形状，原样转发）；
-//   - 模型目录实时拉取（model_catalog），拉不到回落静态单条；
+//   - 模型目录实时拉取（model_catalog）；
 //   - token 自动续期（POST /refresh，refresh_token 可能轮换）；
 //   - 积分额度查询（GET {points_base}/balance）；
 //   - 每日签到（登录领取 grant，幂等）；
@@ -23,7 +23,6 @@ import (
 	"freetier2api-plugin/cpasdk/pluginapi"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
-	"freetier2api-plugin/internal/logger"
 )
 
 // adapter 是 core.Vendor 在小浣熊上的实现。
@@ -121,10 +120,13 @@ func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, erro
 	return v.modelsToPluginAPI(models), nil
 }
 
-// ModelsForAuth 返回该凭证可用的模型。
-//
-// 用**该凭证自己的 token** 去探测；目录失败时回落静态兜底单条而不是
-// 返回空（小浣熊目录接口稳定，兜底只是为了目录抖动时账号还能用）。
+// RefreshModels implements core.ModelRefresher; every call probes the live
+// upstream model catalog.
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	return v.StaticModels(ctx)
+}
+
+// ModelsForAuth 返回该凭证可用的模型。失败时保留上游错误，不编造模型清单。
 func (v *adapter) ModelsForAuth(ctx context.Context, cred *core.Credential) ([]pluginapi.ModelInfo, error) {
 	native, errNative := v.Native(cred)
 	if errNative != nil {
@@ -132,8 +134,7 @@ func (v *adapter) ModelsForAuth(ctx context.Context, cred *core.Credential) ([]p
 	}
 	models, errModels := FetchModels(ctx, v.resolveLLMBase(), native.AccessTokenValue())
 	if errModels != nil {
-		logger.Info("raccoon：模型目录回退到静态清单：%v", errModels)
-		models = StaticFallbackModels()
+		return nil, errModels
 	}
 	return v.modelsToPluginAPI(models), nil
 }

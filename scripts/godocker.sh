@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # 在容器里跑本项目的 Go 命令（本机没有 Go 工具链，只有 docker 镜像里有）。
 #
-# 用 golang:1.24（Debian 版，自带 gcc，cgo 构建 c-shared 需要 C 编译器）。
+# 用与 CPA v8.1.27 匹配的 golang:1.26.10（Debian 版，自带 gcc）。
 #
 # **不要用 alpine 版**：宿主 CPA 镜像是 Debian(glibc)，alpine(musl) 构建的
 # .so 会以 "libc.musl-aarch64.so.1: cannot open shared object file" 加载失败。
@@ -13,7 +13,7 @@
 #   ./scripts/godocker.sh run ./scripts/packstore ...  # go run
 set -euo pipefail
 
-IMAGE="golang:1.24"
+IMAGE="golang:1.26.10"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 # GOCACHE/GOMODCACHE 落在宿主挂载卷外的匿名卷里，避免与宿主的 GOPATH 冲突，

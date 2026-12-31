@@ -24,6 +24,8 @@ func TestNegotiatedSchemaVersion(t *testing.T) {
 		{"宿主字段缺失按最初契约", 0, 1},
 		{"老宿主 6", 6, 6},
 		{"中间版本 8", 8, 8},
+		{"CPA v8.1.8 契约 11", 11, 11},
+		{"CPA v8.1.27 契约 13", 13, 13},
 		{"与当前契约相同", pluginabi.SchemaVersion, pluginabi.SchemaVersion},
 		{"比插件新也不超过插件支持的上限", pluginabi.SchemaVersion + 5, pluginabi.SchemaVersion},
 	}

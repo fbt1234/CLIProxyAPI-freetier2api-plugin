@@ -285,6 +285,46 @@ func TestPrepareBodyBuildsTraeCodeEnvelope(t *testing.T) {
 	}
 }
 
+func TestPrepareBodyNormalizesMaxCompletionTokens(t *testing.T) {
+	cfg := ConfigFor(RegionCN)
+	resolved := ResolvedModel{ConfigName: "glm-5.2", WireName: "glm-5.2__dev"}
+	tests := []struct {
+		name    string
+		input   string
+		wantMax any
+	}{
+		{
+			name:    "current field translated",
+			input:   `{"model":"glm-5.2","max_completion_tokens":8192,"messages":[]}`,
+			wantMax: float64(8192),
+		},
+		{
+			name:    "legacy field takes precedence",
+			input:   `{"model":"glm-5.2","max_tokens":4096,"max_completion_tokens":8192,"messages":[]}`,
+			wantMax: float64(4096),
+		},
+	}
+
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			body, _, errPrep := PrepareBody([]byte(testCase.input), cfg, resolved)
+			if errPrep != nil {
+				t.Fatalf("PrepareBody: %v", errPrep)
+			}
+			var got map[string]any
+			if errJSON := json.Unmarshal(body, &got); errJSON != nil {
+				t.Fatalf("decode body: %v", errJSON)
+			}
+			if got["max_tokens"] != testCase.wantMax {
+				t.Errorf("max_tokens = %v, want %v", got["max_tokens"], testCase.wantMax)
+			}
+			if _, hasAlias := got["max_completion_tokens"]; hasAlias {
+				t.Error("max_completion_tokens alias was not removed")
+			}
+		})
+	}
+}
+
 // TestPrepareBodyNormalizesOpenAITools 锁定 tools 扁平化：
 // OpenAI 嵌套格式 [{type:"function", function:{...}}] 必须转为 Trae 扁平格式，
 // 否则 llm_raw_chat 网关直接 400（见 2026-11-01 spec）。

@@ -601,9 +601,18 @@ func TestConsoleLoadModelsButtonRefreshesUpstream(t *testing.T) {
 	page := Page("/plugins/freetier")
 
 	for _, literal := range []string{
-		`api("POST", "/models/refresh"`, // 真正触发上游拉取
-		`refreshModels(false);`,         // 按钮绑定到刷新入口
-		"从上游刷新失败：",                      // 上游错误原样呈现
+		`api("POST", "/models/refresh"`,        // 真正触发上游拉取
+		`refreshModels(false);`,                // 按钮绑定到刷新入口
+		"从上游刷新失败：",                             // 上游错误原样呈现
+		"if (data && data.pending_probes) {",   // 后台探测未结束时不重复强制拉取
+		`id="modelProbeStatus"`,                // 明确提示模型清单仍在加载
+		`aria-live="polite"`,                   // 异步状态更新对屏幕阅读器可见
+		"data.pending_probes > 0",              // 只在确有后台探测时显示提示
+		"function scheduleModelsPoll()",        // 探测超出首轮等待后仍会继续更新状态
+		"Math.min(modelsPollDelay * 2, 30000)", // 轮询退避并限制频率
+		`setAttribute("aria-busy", "true")`,    // 手动刷新时显示忙碌状态
+		`t("正在读取模型清单…")`,                       // 按钮状态有明确文案
+		"model-empty-state",                    // 空目录与筛选无结果有独立布局
 	} {
 		if !strings.Contains(page, literal) {
 			t.Fatalf("console page missing model-refresh wiring (%s)", literal)
@@ -615,7 +624,7 @@ func TestConsoleLoadModelsButtonRefreshesUpstream(t *testing.T) {
 }
 
 // TestConsoleModelTableMergesIDAndCredits 锁定模型表的列重构：
-// 「模型 ID」与「别名」合并为一列，原「别名」位置改为「费用倍率」。
+// 「模型 ID」与「别名」合并为一列，原「别名」位置改为「计费信息」。
 func TestConsoleModelTableMergesIDAndCredits(t *testing.T) {
 	page := Page("/plugins/freetier")
 
@@ -625,7 +634,20 @@ func TestConsoleModelTableMergesIDAndCredits(t *testing.T) {
 		"modelCreditsCell", // 费用倍率列
 		"model.credits",    // 读后端下发的 credits
 		`"模型 ID"`,
-		`"费用倍率"`,
+		`"计费信息"`,
+		`if (num === 0) return t("免费")`,
+		`t("未知/上游未提供")`,
+		`"credit-free"`,
+		`"credit-unknown"`,
+		`String(m.credits || "")`,
+		`id="modelVendorFilter"`,
+		`id="modelSelectionCount"`,
+		"function renderModelVendorFilter()",
+		`aria-pressed`,
+		"function syncModelActions()",
+		`button.disabled = count === 0`,
+		`.model-toolbar {`,
+		`.model-vendor-tab.is-active`,
 		`"✎"`,              // 铅笔图标（字面量，不引入 SVG/innerHTML）
 		"creditsSortOrder", // 倍率列点击排序
 		"modelCreditValue", // 倍率值解析（无倍率沉底）

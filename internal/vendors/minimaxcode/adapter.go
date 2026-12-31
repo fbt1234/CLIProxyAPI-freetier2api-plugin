@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
-	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 )
 
@@ -94,58 +93,49 @@ func (v *adapter) Match(fileName, provider string, raw map[string]any) bool {
 
 // ---- 模型 ----
 
-// ModelsForAuth 返回本区域「内置目录 ∪ 账号工作区」的模型清单。
-//
-// 内置目录是注册表骨架：它带完整的上下文/输出/工具元数据，以及插件侧
-// 构造的 -thinking 变体 ID。工作区 /config 是上游当前可用模型的权威来源，
-// 但只用来补充内置目录里没有的新模型——整体替换会让既有 ID（尤其
-// -thinking）与元数据消失，造成兼容性回归。
-//
-// 拉取失败时只用内置目录：宁可给旧 ID 也不给空清单（空清单会让宿主
-// 淘汰凭证，而旧 ID 至多在对话时报错）。
+// ModelsForAuth 返回当前账号上游工作区实时提供的模型清单。
 func (v *adapter) ModelsForAuth(ctx context.Context, cred *core.Credential) ([]pluginapi.ModelInfo, error) {
-	static, errStatic := v.StaticModels(ctx)
-	if errStatic != nil {
-		return nil, errStatic
-	}
 	native, errNative := v.Native(cred)
 	if errNative != nil {
-		return static, nil
+		return nil, errNative
 	}
-	workspace := v.workspace.models(ctx, native, v.baseURL)
-	merged := mergeWorkspaceModels(static, workspace)
-	if len(workspace) > 0 {
-		// 成功合并的一轮落盘：下一轮上游抖动时用它代替内置清单兜底。
-		catalog.Save(catalogVendor, modelsFromInfo(merged))
+	workspace, errFetch := fetchWorkspaceModels(ctx, native, v.baseURL)
+	if errFetch != nil {
+		return nil, errFetch
 	}
-	return merged, nil
+	if len(workspace) == 0 {
+		return nil, core.NewPluginError("minimax_config_empty", "upstream returned no MiniMax Code models", 502)
+	}
+	v.workspace.replace(native, v.baseURL, workspace)
+	return mergeWorkspaceModels(nil, workspace), nil
 }
 
-// StaticModels 返回本区域的模型清单。
-func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
-	models, errModels := FetchModels(ctx, v.region)
-	if errModels != nil {
-		return nil, errModels
-	}
-	return modelsToPluginAPI(models), nil
-}
-
-// modelsToPluginAPI 把上游模型条目转成宿主契约类型。
-func modelsToPluginAPI(models []Model) []pluginapi.ModelInfo {
-	return core.ConvertModels(models, func(model Model) (core.ModelDescriptor, bool) {
-		if strings.TrimSpace(model.ID) == "" {
-			return core.ModelDescriptor{}, false
-		}
-		return core.ModelDescriptor{
-			ID:                 model.ID,
-			Name:               model.Name,
-			Description:        model.Description,
-			ContextLength:      model.ContextWindow,
-			MaxOutputTokens:    model.MaxOutput,
-			SupportsTools:      model.SupportsTools,
-			CanDisableThinking: !model.IsReasoning,
-		}, true
+// RefreshModels fetches the current account workspace directly from upstream.
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	native, okNative := core.ProbeNativeCredential(v.Env, v.ID(), func(credential *core.Credential) (*Credential, bool) {
+		native, errNative := v.Native(credential)
+		return native, errNative == nil
 	})
+	if !okNative || native == nil {
+		return nil, core.NewPluginError("minimax_credential_missing", "no usable MiniMax Code credential is available for model refresh", 404)
+	}
+
+	workspace, errFetch := fetchWorkspaceModels(ctx, native, v.baseURL)
+	if errFetch != nil {
+		return nil, errFetch
+	}
+	if len(workspace) == 0 {
+		return nil, core.NewPluginError("minimax_config_empty", "upstream returned no MiniMax Code models", 502)
+	}
+
+	refreshed := mergeWorkspaceModels(nil, workspace)
+	v.workspace.replace(native, v.baseURL, workspace)
+	return refreshed, nil
+}
+
+// StaticModels uses an available account to fetch the current upstream catalog.
+func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	return v.RefreshModels(ctx)
 }
 
 // ---- 执行 ----
@@ -245,5 +235,6 @@ var (
 	_ core.LoginProvider   = (*adapter)(nil)
 	_ core.QuotaProvider   = (*adapter)(nil)
 	_ core.ModelsProvider  = (*adapter)(nil)
+	_ core.ModelRefresher  = (*adapter)(nil)
 	_ core.TaskRunner      = (*adapter)(nil)
 )

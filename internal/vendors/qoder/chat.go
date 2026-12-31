@@ -15,6 +15,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -59,17 +60,18 @@ func RunChatCompletions(b *Bridge, payload []byte, w io.Writer) error {
 	var content strings.Builder
 	var toolCallBuf []interface{}
 	var inputTokens, outputTokens int
-	errCall := b.CallQoder(context.Background(), InferAgent(req.Model), messages, req.Model, req.Tools, func(d Delta) {
-		if d.InputTokens > 0 || d.OutputTokens > 0 {
-			inputTokens, outputTokens = d.InputTokens, d.OutputTokens
-		}
-		if d.Content != "" {
-			content.WriteString(d.Content)
-		}
-		if d.ToolCalls != nil {
-			toolCallBuf = mergeToolCallDeltas(toolCallBuf, d.ToolCalls)
-		}
-	})
+	errCall := b.CallQoderWithOpts(context.Background(), InferAgent(req.Model), messages, req.Model, req.Tools,
+		CallOpts{MaxTokens: req.MaxTokens}, func(d Delta) {
+			if d.InputTokens > 0 || d.OutputTokens > 0 {
+				inputTokens, outputTokens = d.InputTokens, d.OutputTokens
+			}
+			if d.Content != "" {
+				content.WriteString(d.Content)
+			}
+			if d.ToolCalls != nil {
+				toolCallBuf = mergeToolCallDeltas(toolCallBuf, d.ToolCalls)
+			}
+		})
 	if errCall != nil {
 		return errCall
 	}
@@ -127,41 +129,42 @@ func StreamChatCompletions(ctx context.Context, b *Bridge, payload []byte, emit 
 	// emitErr 记下客户端侧写失败：SSE 一旦写不出去（浏览器断开、上游连接
 	// 被掐），继续生成只会白烧额度，必须停下来并把错误交给调用方。
 	var emitErr error
-	errCall := b.CallQoder(ctx, InferAgent(req.Model), messages, req.Model, req.Tools, func(d Delta) {
-		if emitErr != nil {
-			return
-		}
-		if d.InputTokens > 0 || d.OutputTokens > 0 {
-			inputTokens, outputTokens = d.InputTokens, d.OutputTokens
-		}
-		chunk := MakeChatChunk(reqID, created, req.Model)
-		choices, _ := chunk["choices"].([]interface{})
-		if len(choices) > 0 {
-			entry, _ := choices[0].(map[string]interface{})
-			delta, _ := entry["delta"].(map[string]interface{})
-			if delta != nil {
-				if d.Content != "" {
-					delta["role"] = "assistant"
-					delta["content"] = d.Content
-				}
-				if d.Reasoning != "" {
-					// reasoning_content 是 DeepSeek 系客户端的约定字段。
-					delta["reasoning_content"] = d.Reasoning
-				}
-				if d.ToolCalls != nil {
-					delta["tool_calls"] = d.ToolCalls
-					hasToolCalls = true
+	errCall := b.CallQoderWithOpts(ctx, InferAgent(req.Model), messages, req.Model, req.Tools,
+		CallOpts{MaxTokens: req.MaxTokens}, func(d Delta) {
+			if emitErr != nil {
+				return
+			}
+			if d.InputTokens > 0 || d.OutputTokens > 0 {
+				inputTokens, outputTokens = d.InputTokens, d.OutputTokens
+			}
+			chunk := MakeChatChunk(reqID, created, req.Model)
+			choices, _ := chunk["choices"].([]interface{})
+			if len(choices) > 0 {
+				entry, _ := choices[0].(map[string]interface{})
+				delta, _ := entry["delta"].(map[string]interface{})
+				if delta != nil {
+					if d.Content != "" {
+						delta["role"] = "assistant"
+						delta["content"] = d.Content
+					}
+					if d.Reasoning != "" {
+						// reasoning_content 是 DeepSeek 系客户端的约定字段。
+						delta["reasoning_content"] = d.Reasoning
+					}
+					if d.ToolCalls != nil {
+						delta["tool_calls"] = d.ToolCalls
+						hasToolCalls = true
+					}
 				}
 			}
-		}
-		encoded, errMarshal := json.Marshal(chunk)
-		if errMarshal != nil {
-			return
-		}
-		if errEmit := emit(encoded); errEmit != nil {
-			emitErr = errEmit
-		}
-	})
+			encoded, errMarshal := json.Marshal(chunk)
+			if errMarshal != nil {
+				return
+			}
+			if errEmit := emit(encoded); errEmit != nil {
+				emitErr = errEmit
+			}
+		})
 	if emitErr != nil {
 		return emitErr
 	}
@@ -294,6 +297,7 @@ func cloneToolCall(src map[string]interface{}) map[string]interface{} {
 type chatRequest struct {
 	Model     string
 	Stream    bool
+	MaxTokens int
 	Messages  []interface{}
 	Tools     interface{}
 	ToolsUsed bool
@@ -309,14 +313,37 @@ func decodeChatRequest(payload []byte) (chatRequest, error) {
 	messages, _ := raw["messages"].([]interface{})
 	tools := raw["tools"]
 	stream, _ := raw["stream"].(bool)
+	maxTokens, errMaxTokens := decodeMaxTokens(raw)
+	if errMaxTokens != nil {
+		return chatRequest{}, errMaxTokens
+	}
 	return chatRequest{
 		Model:     StrValDefault(raw, "model", "auto"),
 		Stream:    stream,
+		MaxTokens: maxTokens,
 		Messages:  messages,
 		Tools:     tools,
 		ToolsUsed: tools != nil,
 		Prompt:    ExtractLatestUserPrompt(messages),
 	}, nil
+}
+
+// decodeMaxTokens accepts OpenAI's current max_completion_tokens field and the
+// deprecated max_tokens alias. The current field wins when both are supplied.
+func decodeMaxTokens(raw map[string]interface{}) (int, error) {
+	for _, key := range []string{"max_completion_tokens", "max_tokens"} {
+		value, exists := raw[key]
+		if !exists {
+			continue
+		}
+		number, okNumber := value.(float64)
+		if !okNumber || math.Trunc(number) != number || number < 0 || number > float64(1<<31-1) {
+			return 0, core.NewPluginError("invalid_request",
+				key+" must be a non-negative integer", http.StatusBadRequest)
+		}
+		return int(number), nil
+	}
+	return 0, nil
 }
 
 func BuildQoderMessages(templateMsgs []interface{}, incoming []interface{}, prompt string, toolsEnabled bool) []interface{} {

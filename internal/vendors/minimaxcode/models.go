@@ -12,131 +12,14 @@ import (
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
-	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/logger"
 )
 
-// Model 是 MiniMax Code 支持的模型元数据。
-type Model struct {
-	ID            string
-	Name          string
-	Description   string
-	ContextWindow int64
-	MaxOutput     int64
-	SupportsTools bool
-	IsReasoning   bool
-	UpstreamModel string
-	Variant       string
-}
-
-// defaultAgentModelID 是上游「Agent 模式」的协议默认项（不带 model_id，
-// 由上游按账号挑模型）。它不是模型目录的一部分，只是请求协议的缺省值。
-const defaultAgentModelID = "minimax-agent"
-
-// defaultAgentModel 返回协议默认的 Agent 模式条目。
-func defaultAgentModel() Model {
-	return Model{
-		ID:            defaultAgentModelID,
-		Name:          "MiniMax Agent",
-		Description:   "通用 Agent，自动规划并调用工具",
-		ContextWindow: core.DefaultContextWindowTokens,
-		MaxOutput:     core.DefaultMaxOutputTokens,
-		SupportsTools: true,
-	}
-}
-
-// staticModels 返回注册用的骨架清单。
-//
-// 唯一的上游来源是账号工作区的 /config（按账号列出 model_id 与可用变体），
-// 它由 ModelsForAuth 合并后落盘；这里读的是那份快照。没有快照时只给协议
-// 默认的 Agent 模式——不再内置一份会过期的模型表。
-func staticModels() []Model {
-	var cached []Model
-	if !catalog.Load(catalogVendor, &cached) || len(cached) == 0 {
-		return []Model{defaultAgentModel()}
-	}
-	hasAgent := false
-	for _, model := range cached {
-		if strings.EqualFold(model.ID, defaultAgentModelID) {
-			hasAgent = true
-			break
-		}
-	}
-	if !hasAgent {
-		cached = append([]Model{defaultAgentModel()}, cached...)
-	}
-	return cached
-}
-
-// catalogVendor 是落盘快照的键。
-const catalogVendor = "minimaxcode"
-
-// hasParam 报告参数列表里是否含某项（大小写不敏感）。
-func hasParam(params []string, name string) bool {
-	for _, param := range params {
-		if strings.EqualFold(strings.TrimSpace(param), name) {
-			return true
-		}
-	}
-	return false
-}
-
-// modelsFromInfo 把宿主契约条目转回内部形态，用于落盘。
-func modelsFromInfo(infos []pluginapi.ModelInfo) []Model {
-	out := make([]Model, 0, len(infos))
-	for _, info := range infos {
-		id := strings.TrimSpace(info.ID)
-		if id == "" {
-			continue
-		}
-		out = append(out, Model{
-			ID:            id,
-			Name:          core.FirstNonEmpty(strings.TrimSpace(info.DisplayName), core.FirstNonEmpty(strings.TrimSpace(info.Name), id)),
-			Description:   info.Description,
-			ContextWindow: info.ContextLength,
-			MaxOutput:     info.MaxCompletionTokens,
-			SupportsTools: hasParam(info.SupportedParameters, "tools"),
-			IsReasoning:   info.Thinking != nil,
-		})
-	}
-	return out
-}
-
-// FindModel 根据客户端请求的模型 ID 查找模型配置。
-func findModel(modelID string) (Model, bool) {
-	clean := strings.ToLower(strings.TrimSpace(modelID))
-	// 如果带有前缀，剥离前缀
-	if idx := strings.Index(clean, ":"); idx >= 0 {
-		clean = clean[idx+1:]
-	}
-	for _, m := range staticModels() {
-		if strings.EqualFold(m.ID, clean) {
-			return m, true
-		}
-	}
-	// 未注册的名字：交给工作区解析按 model_id 直接匹配，解析不到才用 Agent 模式。
-	return Model{ID: clean, Name: clean}, false
-}
-
-// FetchModels 返回供宿主注册的模型清单：上次成功合并的账号工作区目录。
-//
-// 无匿名目录接口可打，真正的上游清单来自按账号的 /config（ModelsForAuth
-// 合并后落盘）。没有快照时只有协议默认的 Agent 模式。
-func FetchModels(ctx context.Context, region Region) ([]Model, error) {
-	_ = ctx
-	_ = region
-	return staticModels(), nil
-}
-
 // 本文件实现「按账号工作区解析上游模型 ID」。
 //
-// 为什么需要它：上游会改名/下线模型（实测 2026-10-25：订阅工作区里的
-// M3.1-Flash 已从 MiniMax-M3.1-Flash-Preview 更名为 MiniMax-M3.1-Flash），
-// 而内置目录是编译期固化的——继续发旧 ID 会被 Agent 会话以
-// 1406010011 "explicit model is not registered" 拒绝。
-// 权威来源是 account 域的 /config（签名请求），它按账号列出当前可用的
-// model_id；解析失败时回落内置目录（旧行为），不拖垮对话。
+// 上游会改名或下线模型，因此 account 域的 /config（签名请求）是唯一
+// 权威来源；它按账号列出当前可用的 model_id。
 
 const (
 	workspaceModelsTTL        = 10 * time.Minute
@@ -166,9 +49,25 @@ type workspaceCache struct {
 	entries map[string]workspaceCacheEntry
 }
 
+// replace stores the result of an explicit upstream refresh without consulting
+// the cache first.
+func (c *workspaceCache) replace(cred *Credential, baseURLOverride string, models []workspaceModel) {
+	if c == nil || cred == nil || len(models) == 0 {
+		return
+	}
+	key := workspaceAccountKey(cred, baseURLOverride)
+	copied := append([]workspaceModel(nil), models...)
+	c.mu.Lock()
+	if c.entries == nil {
+		c.entries = map[string]workspaceCacheEntry{}
+	}
+	c.entries[key] = workspaceCacheEntry{models: copied, fetchedAt: time.Now()}
+	c.mu.Unlock()
+}
+
 // models 返回该账号工作区当前可用的模型清单（带 TTL 与失败冷却）。
 //
-// 失败时沿用上一次成功的结果；从未成功过则返回 nil，调用方回落内置目录。
+// 失败时沿用上一次成功的上游结果；从未成功过则返回 nil。
 func (c *workspaceCache) models(ctx context.Context, cred *Credential, baseURLOverride string) []workspaceModel {
 	if cred == nil {
 		return nil
@@ -275,11 +174,8 @@ func fetchWorkspaceModels(ctx context.Context, cred *Credential, baseURLOverride
 	return models, nil
 }
 
-// mergeWorkspaceModels 以内置目录为骨架，补上工作区里新增的模型。
-//
-// 内置目录里的同名模型不替换元数据：工作区只声明了 ID/展示名/上下文，
-// 直接覆盖会丢掉 MaxOutput、工具能力与 -thinking 变体。工作区显式声明
-// thinking 的新模型额外注册一个 <id>-thinking 入口，与内置清单命名一致。
+// mergeWorkspaceModels maps the current upstream workspace to model entries.
+// Explicit thinking variants get a separate <id>-thinking selector.
 func mergeWorkspaceModels(static []pluginapi.ModelInfo, workspace []workspaceModel) []pluginapi.ModelInfo {
 	if len(workspace) == 0 {
 		return static
@@ -314,9 +210,8 @@ func mergeWorkspaceModels(static []pluginapi.ModelInfo, workspace []workspaceMod
 
 // workspaceModelInfo 把工作区模型补成完整的对外条目。
 //
-// /config 只给 ID/展示名/上下文，输出上限与工具能力缺失；沿用内置目录的
-// 兜底值，避免注册后 MaxCompletionTokens=0、SupportsTools=false 与同包
-// 其它模型描述不一致。
+// /config only provides ID/name/context, so output and tools use conservative
+// defaults required by the host model contract.
 func workspaceModelInfo(id, displayName, description string, contextLimit int64) pluginapi.ModelInfo {
 	if contextLimit <= 0 {
 		contextLimit = core.DefaultContextWindowTokens
@@ -332,16 +227,13 @@ func workspaceModelInfo(id, displayName, description string, contextLimit int64)
 }
 
 // resolveWorkspaceModel 把客户端请求的模型解析成工作区当前注册的 model_id。
-//
-// 匹配顺序：请求 ID（去 -thinking 后缀再试）→ 内置目录的 UpstreamModel。
-// 命中工作区模型时同时校对 variant（工作区声明支持才带上）。
-// 未命中返回 ok=false，调用方沿用内置目录的 UpstreamModel（旧行为）。
-func resolveWorkspaceModel(ctx context.Context, cache *workspaceCache, cred *Credential, baseURLOverride, modelID string, bundled Model) (string, string, bool) {
+// 请求 ID 去掉 -thinking 后缀后与当前工作区的 model_id 匹配。
+func resolveWorkspaceModel(ctx context.Context, cache *workspaceCache, cred *Credential, baseURLOverride, modelID string) (string, string, bool) {
 	models := cache.models(ctx, cred, baseURLOverride)
 	if len(models) == 0 {
 		return "", "", false
 	}
-	variant := bundled.Variant
+	variant := ""
 	base := normalizeModelProbe(modelID)
 	if strings.HasSuffix(base, "thinking") {
 		// thinking 变体在请求侧以后缀表达；工作区侧以 supported_variants 表达。
@@ -351,7 +243,7 @@ func resolveWorkspaceModel(ctx context.Context, cache *workspaceCache, cred *Cre
 		base = strings.TrimSuffix(strings.TrimSuffix(base, "thinking"), "-")
 	}
 	for _, item := range models {
-		if !strings.EqualFold(item.ModelID, base) && !strings.EqualFold(item.ModelID, bundled.UpstreamModel) {
+		if !strings.EqualFold(item.ModelID, base) {
 			continue
 		}
 		resolved := item.ModelID

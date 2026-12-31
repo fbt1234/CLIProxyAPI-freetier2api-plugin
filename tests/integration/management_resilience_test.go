@@ -11,7 +11,7 @@ package tests
 //     控制台就整家供应商缺模型；而前端只在「合计为 0」时才自动刷新。
 //
 // 对应修复：额度查询改到后台作用域（单轮 singleflight），模型列表在缓存为
-// 空时按供应商补探测（singleflight + 冷却）。
+// 空时按供应商后台补探测（singleflight + 冷却），页面轮询更新结果。
 
 import (
 	"context"
@@ -132,10 +132,6 @@ func TestConsoleModelsProbeWhenCacheEmpty(t *testing.T) {
 		return fakeUpstreamResponse{Status: http.StatusNotFound, Body: `{"code":404}`}
 	})
 
-	resp := managementCall(t, "GET", "/models")
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("/models = %d: %s", resp.StatusCode, resp.Body)
-	}
 	var payload struct {
 		Models []struct {
 			ID       string `json:"id"`
@@ -143,16 +139,18 @@ func TestConsoleModelsProbeWhenCacheEmpty(t *testing.T) {
 		} `json:"models"`
 		PendingProbes int `json:"pending_probes"`
 	}
-	if errUnmarshal := json.Unmarshal(resp.Body, &payload); errUnmarshal != nil {
-		t.Fatalf("decode models: %v (%s)", errUnmarshal, resp.Body)
-	}
-	var found bool
-	for _, model := range payload.Models {
-		if model.ID == "glm-5.2" {
-			found = true
+	if !waitFor(t, 5*time.Second, func() bool {
+		resp := managementCall(t, "GET", "/models")
+		if resp.StatusCode != http.StatusOK || json.Unmarshal(resp.Body, &payload) != nil {
+			return false
 		}
-	}
-	if !found {
+		for _, model := range payload.Models {
+			if model.ID == "glm-5.2" {
+				return true
+			}
+		}
+		return false
+	}) {
 		t.Fatalf("console models must include the probed vendor models, got %+v (pending=%d)",
 			payload.Models, payload.PendingProbes)
 	}
@@ -346,23 +344,25 @@ func TestUnavailableCredentialStillServesConsole(t *testing.T) {
 	// 宿主因上游限流给它打上临时冷却。
 	host.MarkUnavailable("autoclawglobal-oc_test.json", true)
 
-	models := managementCall(t, "GET", "/models")
 	var payload struct {
 		Models []struct {
 			VendorID string `json:"vendor_id"`
 		} `json:"models"`
 	}
-	if errUnmarshal := json.Unmarshal(models.Body, &payload); errUnmarshal != nil {
-		t.Fatalf("decode models: %v (%s)", errUnmarshal, models.Body)
-	}
-	var listed bool
-	for _, model := range payload.Models {
-		if model.VendorID == "autoclawglobal" {
-			listed = true
+	if !waitFor(t, 5*time.Second, func() bool {
+		models := managementCall(t, "GET", "/models")
+		if json.Unmarshal(models.Body, &payload) != nil {
+			return false
 		}
-	}
-	if !listed {
-		t.Fatalf("a temporarily unavailable credential must not drop its vendor from the model list: %s", models.Body)
+		for _, model := range payload.Models {
+			if model.VendorID == "autoclawglobal" {
+				return true
+			}
+		}
+		return false
+	}) {
+		t.Fatalf("a temporarily unavailable credential must not drop its vendor from the model list: %s",
+			mustMarshal(payload.Models))
 	}
 }
 
@@ -428,7 +428,12 @@ func TestCooldownWithFailingUpstreamKeepsConsole(t *testing.T) {
 	})
 
 	// 先成功一次，把模型清单写进缓存。
-	managementCall(t, "GET", "/models")
+	if !waitFor(t, 5*time.Second, func() bool {
+		models := managementCall(t, "GET", "/models")
+		return strings.Contains(string(models.Body), "kept-model-free")
+	}) {
+		t.Fatal("initial model probe did not populate the catalog")
+	}
 
 	// 上游开始失败，宿主同时打上临时冷却。
 	healthy = false

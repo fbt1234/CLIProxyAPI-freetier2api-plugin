@@ -1,6 +1,11 @@
 package workbuddy
 
 import (
+	"context"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -32,6 +37,113 @@ func TestNonChatModelFiltersVideoFamilies(t *testing.T) {
 		if got := nonChatModel(tc.entry); got != tc.want {
 			t.Fatalf("%s: nonChatModel = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestFetchModelsForceRefreshesAndReplacesEachRegion(t *testing.T) {
+	var mu sync.Mutex
+	calls := map[string]int{}
+	installHostHTTP(t, func(method, rawURL string) (int, string) {
+		if method != http.MethodGet {
+			return http.StatusMethodNotAllowed, `{}`
+		}
+		mu.Lock()
+		calls[rawURL]++
+		mu.Unlock()
+		id := "cn-live"
+		if strings.Contains(rawURL, ".workbuddy.ai/") {
+			id = "global-live"
+		}
+		if strings.HasSuffix(rawURL, v3ConfigPath) {
+			return http.StatusOK, fmt.Sprintf(`{"code":0,"data":{"models":[{"id":%q,"name":%q,"maxInputTokens":100,"maxOutputTokens":2048}]}}`, id, id)
+		}
+		return http.StatusOK, `{"code":0,"data":{"agents":[],"models":[]}}`
+	})
+
+	rt := newRuntime(core.Env{})
+	now := time.Now()
+	for _, region := range []Region{RegionCN, RegionGlobal} {
+		rt.modelCache[region] = modelCacheEntry{
+			models:    []ModelInfo{{ID: "stale-" + string(region)}},
+			fetchedAt: now,
+		}
+	}
+	client := NewClient(rt, rt.options(context.Background()))
+
+	for _, region := range []Region{RegionCN, RegionGlobal} {
+		got, errFetch := client.FetchModelsForce(region)
+		if errFetch != nil {
+			t.Fatalf("%s forced refresh failed: %v", region, errFetch)
+		}
+		wantID := "cn-live"
+		if region.IsGlobal() {
+			wantID = "global-live"
+		}
+		if len(got) != 1 || got[0].ID != wantID {
+			t.Fatalf("%s returned models = %#v, want only %q", region, got, wantID)
+		}
+		rt.modelMu.Lock()
+		cached := rt.modelCache[region]
+		rt.modelMu.Unlock()
+		if len(cached.models) != 1 || cached.models[0].ID != wantID || cached.fetchedAt.IsZero() {
+			t.Fatalf("%s cache was not replaced: %#v", region, cached)
+		}
+	}
+
+	for _, region := range []Region{RegionCN, RegionGlobal} {
+		base := GetEndpoints(region).ChatBase
+		mu.Lock()
+		configCalls := calls[base+v3ConfigPath]
+		mu.Unlock()
+		wantCalls := 1
+		if region.IsGlobal() {
+			wantCalls = 2
+		}
+		if configCalls != wantCalls {
+			t.Fatalf("%s upstream config calls = %d, want %d", region, configCalls, wantCalls)
+		}
+	}
+}
+
+func TestFetchModelsDoesNotReturnStaleCatalogAfterUpstreamFailure(t *testing.T) {
+	var mu sync.Mutex
+	calls := 0
+	installHostHTTP(t, func(_, rawURL string) (int, string) {
+		if strings.HasSuffix(rawURL, v3ConfigPath) || strings.Contains(rawURL, "/enterprises/") {
+			mu.Lock()
+			calls++
+			mu.Unlock()
+		}
+		return http.StatusServiceUnavailable, `{"message":"upstream unavailable"}`
+	})
+
+	rt := newRuntime(core.Env{})
+	rt.modelCache[RegionCN] = modelCacheEntry{
+		models:    []ModelInfo{{ID: "stale-model"}},
+		fetchedAt: time.Now().Add(-modelCacheTTL - time.Minute),
+	}
+	client := NewClient(rt, rt.options(context.Background()))
+
+	got, errFetch := client.FetchModels(RegionCN)
+	if errFetch == nil || len(got) != 0 {
+		t.Fatalf("FetchModels() = %#v, %v; want an error and no stale catalog", got, errFetch)
+	}
+	mu.Lock()
+	firstCalls := calls
+	mu.Unlock()
+	if firstCalls == 0 {
+		t.Fatal("expected an upstream refresh attempt")
+	}
+
+	got, retryErr := client.FetchModels(RegionCN)
+	if retryErr == nil || len(got) != 0 {
+		t.Fatalf("cooldown FetchModels() = %#v, %v; want the refresh error and no stale catalog", got, retryErr)
+	}
+	mu.Lock()
+	secondCalls := calls
+	mu.Unlock()
+	if secondCalls != firstCalls {
+		t.Fatalf("cooldown made extra upstream requests: before=%d after=%d", firstCalls, secondCalls)
 	}
 }
 

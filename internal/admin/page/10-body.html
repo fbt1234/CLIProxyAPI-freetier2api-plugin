@@ -125,17 +125,9 @@
   <section>
     <div class="card">
       <h2>模型 <span class="muted" id="modelCount"></span></h2>
-      <div class="toolbar">
-        <div class="tgroup lead">
+      <div class="model-toolbar">
+        <div class="model-toolbar-main">
           <button class="act primary" id="btnLoadModels">读取模型清单</button>
-        </div>
-        <div class="tgroup">
-          <button class="act" id="btnDisableModels">停用选中</button>
-          <button class="act" id="btnEnableModels">启用选中</button>
-          <button class="act" id="btnSelectAllModels">全选</button>
-          <button class="act" id="btnSelectNoneModels">清空</button>
-        </div>
-        <div class="tgroup end">
           <label class="filter">筛选 <input type="text" id="modelFilter" placeholder="如 glm / gpt"></label>
           <div class="dropdown cols-setter">
             <button class="act" id="btnModelCols" aria-haspopup="true" aria-expanded="false"
@@ -143,10 +135,19 @@
             <div class="dropdown-menu right" id="modelColsMenu" hidden></div>
           </div>
         </div>
+        <div class="model-toolbar-actions">
+          <span class="model-selection-count" id="modelSelectionCount" aria-live="polite">未选择模型</span>
+          <button class="act" id="btnDisableModels">停用选中</button>
+          <button class="act" id="btnEnableModels">启用选中</button>
+          <button class="act" id="btnSelectAllModels">全选</button>
+          <button class="act" id="btnSelectNoneModels">清空</button>
+        </div>
       </div>
+      <div class="model-vendor-filter" id="modelVendorFilter" role="group" aria-label="按渠道筛选"></div>
       <div class="hint">
         点击「模型 ID」列的模型名或其右侧 ✎ 即可编辑别名（留空=恢复官方 ID）。<b>不同供应商的模型设成同一别名</b>，宿主会当成一个 ID 自动调度。
       </div>
+      <div class="model-probe-status" id="modelProbeStatus" role="status" aria-live="polite" hidden></div>
       <div class="scroll-hint" id="modelsScrollHint">← 左右滑动查看完整表格 →</div>
       <div id="models"></div>
     </div>

@@ -46,9 +46,6 @@ const (
 	OfficeBasePath  = "/api/web/office/v3"
 	SettingInfoPath = "/setting_info"
 	AuthorizePath   = "/code/authorize"
-	// DefaultConfigName 是上游默认对话模型（v1.1.0 时期抓包的目录
-	// default_model；模型 id 与客户端版本无关，之后未变）。
-	DefaultConfigName = "raccoon-8c4485"
 	// DefaultClientVersion 是出站 x-client-version 头的内置值。
 	//
 	// 注意这不是抓包值：官方下载页只给下载按钮、不显示版本号，公开渠道

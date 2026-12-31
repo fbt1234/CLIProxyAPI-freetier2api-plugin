@@ -201,17 +201,67 @@ func NextWakeMinutes(now time.Time, schedule map[string][]int) ([]string, time.T
 		return nil, now.Add(time.Hour)
 	}
 	sort.Ints(minutes)
-	midnight := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	year, month, day := now.Date()
+	location := now.Location()
 	for _, minute := range minutes {
-		candidate := midnight.Add(time.Duration(minute) * time.Minute)
+		candidate := localMinuteOnDate(year, month, day, minute, location)
 		if candidate.After(now) {
-			sort.Strings(byMinute[minute])
-			return byMinute[minute], candidate
+			return scheduledKindsAt(candidate, year, month, day, location, minutes, byMinute), candidate
 		}
 	}
 	first := minutes[0]
-	sort.Strings(byMinute[first])
-	return byMinute[first], midnight.AddDate(0, 0, 1).Add(time.Duration(first) * time.Minute)
+	tomorrow := time.Date(year, month, day+1, 12, 0, 0, 0, location)
+	year, month, day = tomorrow.Date()
+	candidate := localMinuteOnDate(year, month, day, first, location)
+	return scheduledKindsAt(candidate, year, month, day, location, minutes, byMinute), candidate
+}
+
+// scheduledKindsAt includes schedules that converge on one instant after a DST gap.
+func scheduledKindsAt(
+	wake time.Time,
+	year int,
+	month time.Month,
+	day int,
+	location *time.Location,
+	minutes []int,
+	byMinute map[int][]string,
+) []string {
+	kinds := make([]string, 0, len(byMinute))
+	seen := make(map[string]struct{}, len(byMinute))
+	for _, minute := range minutes {
+		if !localMinuteOnDate(year, month, day, minute, location).Equal(wake) {
+			continue
+		}
+		for _, kind := range byMinute[minute] {
+			if _, exists := seen[kind]; exists {
+				continue
+			}
+			seen[kind] = struct{}{}
+			kinds = append(kinds, kind)
+		}
+	}
+	sort.Strings(kinds)
+	return kinds
+}
+
+// localMinuteOnDate builds a scheduled wall-clock time without treating a local
+// day as a fixed 24-hour duration. If the requested minute is skipped by a DST
+// transition, use the first valid minute after it.
+func localMinuteOnDate(year int, month time.Month, day, minute int, location *time.Location) time.Time {
+	for candidateMinute := minute; candidateMinute < 24*60; candidateMinute++ {
+		hour, minuteOfHour := candidateMinute/60, candidateMinute%60
+		candidate := time.Date(year, month, day, hour, minuteOfHour, 0, 0, location)
+		y, m, d := candidate.Date()
+		if y == year && m == month && d == day &&
+			candidate.Hour() == hour && candidate.Minute() == minuteOfHour {
+			return candidate
+		}
+	}
+	// A civil date can be skipped entirely by a time-zone rule. Move to the next
+	// local date rather than returning a timestamp on the wrong day.
+	nextDate := time.Date(year, month, day+1, 12, 0, 0, 0, location)
+	nextYear, nextMonth, nextDay := nextDate.Date()
+	return localMinuteOnDate(nextYear, nextMonth, nextDay, 0, location)
 }
 
 // NextWake 返回下一次唤醒时刻与要执行的任务族（整点入参，分钟实现）。

@@ -160,6 +160,12 @@ func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, erro
 	return modelsToPluginAPI(models), nil
 }
 
+// RefreshModels implements core.ModelRefresher. FetchModels always queries the
+// upstream configuration endpoints directly.
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	return v.StaticModels(ctx)
+}
+
 // applyModelCredits 用一轮模型清单整表替换倍率表。
 func (v *adapter) applyModelCredits(models []Model) {
 	core.FillCredits(&v.credits, models,

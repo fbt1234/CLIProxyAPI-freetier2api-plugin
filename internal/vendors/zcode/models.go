@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 )
@@ -26,9 +25,8 @@ import (
 //
 // 所以两处取并集：字段以 (1) 为准，(1) 没列到的 ID 从 (2) 里**本渠道套餐
 // 模板**（access.type = zhipu-coding-plan-api-key）补，元数据取 modelRules
-// 的通用规则（1M 上下文 / 128K 输出 / 支持工具）。拉取失败时
-// 只回退上一次成功落盘的快照（internal/catalog），不再有编译期清单——
-// 写死的 ID 只会在下一轮改名里变成「选得到但必报 3006」的陷阱。
+// 的通用规则（1M 上下文 / 128K 输出 / 支持工具）。目录只来自当前上游响应，
+// 不读取旧快照或编译期清单。
 
 // Model 是一个可用模型的元数据。
 type Model struct {
@@ -51,29 +49,17 @@ const (
 
 // FetchModels 拉取当前模型清单：client/configs 为主，provider 配置补新 ID。
 //
-// 失败链：上游 → 落盘快照 → 空清单 + 错误。没有第三层编译期常量。
+// 失败时直接返回上游错误，不用旧快照冒充当前目录。
 func FetchModels(ctx context.Context) ([]Model, error) {
 	models, errFetch := fetchUpstream(ctx)
-	if errFetch == nil && len(models) > 0 {
-		catalog.Save(catalogVendor, models)
-		return models, nil
-	}
-	// 凭证/权限类失败必须原样上报，不能拿旧清单掩盖。
-	if errFetch != nil && core.IsDefinitiveFailure(errFetch) {
-		return nil, errFetch
-	}
-	var cached []Model
-	if catalog.Load(catalogVendor, &cached) && len(cached) > 0 {
-		return cached, nil
-	}
 	if errFetch != nil {
 		return nil, errFetch
 	}
-	return nil, fmt.Errorf("上游模型清单为空")
+	if len(models) == 0 {
+		return nil, fmt.Errorf("upstream model catalog is empty")
+	}
+	return models, nil
 }
-
-// catalogVendor 是落盘快照的键。
-const catalogVendor = "zcode"
 
 // fetchUpstream 打两跳：client/configs，以及它指向的 provider 配置。
 func fetchUpstream(ctx context.Context) ([]Model, error) {

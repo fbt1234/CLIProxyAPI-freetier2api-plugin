@@ -226,6 +226,7 @@ type CachedModel struct {
 	MaxOutputTokens int64    `json:"max_output_tokens,omitempty"`
 	Efforts         []string `json:"efforts,omitempty"`
 	DefaultEffort   string   `json:"default_effort,omitempty"`
+	DynamicAllowed  bool     `json:"dynamic_allowed,omitempty"`
 	SupportsImages  bool     `json:"supports_images,omitempty"`
 	SupportsTool    bool     `json:"supports_tool_call,omitempty"`
 	CanDisableThink bool     `json:"can_disable_thinking,omitempty"`

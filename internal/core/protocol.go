@@ -52,10 +52,10 @@ func ModelInfoToPluginAPI(vendorID string, info ModelDescriptor) pluginapi.Model
 		out.SupportedGenerationMethods = append(out.SupportedGenerationMethods, "tool_calls")
 		out.SupportedParameters = append(out.SupportedParameters, ToolParameters()...)
 	}
-	if len(info.Efforts) > 0 || info.DefaultEffort != "" {
+	if len(info.Efforts) > 0 || info.DefaultEffort != "" || info.DynamicAllowed {
 		out.Thinking = &pluginapi.ThinkingSupport{
 			Levels:         info.Efforts,
-			DynamicAllowed: info.DefaultEffort != "",
+			DynamicAllowed: info.DynamicAllowed || info.DefaultEffort != "",
 			ZeroAllowed:    info.CanDisableThinking,
 		}
 	}
@@ -74,6 +74,7 @@ type ModelDescriptor struct {
 	MaxOutputTokens int64
 	Efforts         []string
 	DefaultEffort   string
+	DynamicAllowed  bool
 	SupportsImages  bool
 	SupportsTools   bool
 	// CanDisableThinking 报告该模型是否允许关闭思考。

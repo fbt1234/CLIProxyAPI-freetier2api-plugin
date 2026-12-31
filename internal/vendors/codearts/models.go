@@ -1,6 +1,6 @@
 package codearts
 
-// 模型目录：提供 CodeArts 的内置与福利模型列表。
+// 模型目录：拉取 CodeArts 上游内置通道与福利通道的模型列表。
 // 接口形态以 /v1/model/builtin 的响应为准（见 builtinCatalog 的注释）。
 
 import (
@@ -10,9 +10,9 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
-	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/internal/logger"
@@ -173,27 +173,11 @@ type builtinEntry struct {
 // builtinCatalog 兼容两代响应形态。
 //
 // 实测（2026-09-27）响应是 {"count":6,"builtinModels":[...]}。早期实现只认
-// 顶层 models[]，于是每一轮都解析失败、静默回落内置清单——控制台长期显示
-// 一份写死的旧目录。models[] 保留为兼容分支，不再作为主判据。
+// 顶层 models[]，解析失败后曾由本地旧目录掩盖问题。models[] 保留为兼容分支。
 type builtinCatalog struct {
 	BuiltinModels []builtinEntry `json:"builtinModels"`
 	Models        []builtinEntry `json:"models"`
 }
-
-// cachedModels 返回上一次成功拉取的目录（无快照时为空）。
-//
-// 不保留编译期兜底：写死的 ID 在上游改名后会变成「客户端选得到、请求必报错」
-// 的陷阱。落盘快照至少是上游自己下发过的清单。
-func cachedModels() []Model {
-	var models []Model
-	if catalog.Load(catalogVendor, &models) {
-		return models
-	}
-	return nil
-}
-
-// catalogVendor 是落盘快照的键。
-const catalogVendor = "codearts"
 
 // parseBuiltinModels 解析内置目录响应。
 func parseBuiltinModels(body []byte) ([]Model, error) {
@@ -239,18 +223,33 @@ func parseBuiltinModels(body []byte) ([]Model, error) {
 // 未知时不编造（保持 0，由 core 层决定兜底）。
 func FetchModels(ctx context.Context, cred *Credential) ([]Model, error) {
 	if cred == nil || cred.AccessKeyID == "" {
-		return cachedModels(), nil
+		return nil, fmt.Errorf("CodeArts credential is required to list models")
 	}
 
-	// 福利通道清单只在有凭证时拉取：它是「哪些模型能走每日免费额度」的唯一判据。
-	benefitModels, errBenefit := FetchBenefitModels(ctx, cred)
+	// 两条目录互不依赖：福利清单只补充可免费调用的模型，内置目录是主模型清单。
+	// 并行请求可避免总耗时变成两次上游延迟之和。
+	var (
+		benefitModels []Model
+		errBenefit    error
+		body          []byte
+		errFetch      error
+	)
+	var waitGroup sync.WaitGroup
+	waitGroup.Add(2)
+	go func() {
+		defer waitGroup.Done()
+		benefitModels, errBenefit = FetchBenefitModels(ctx, cred)
+	}()
+	go func() {
+		defer waitGroup.Done()
+		body, errFetch = fetchBuiltinCatalog(ctx, cred)
+	}()
+	waitGroup.Wait()
 	if errBenefit != nil {
 		logger.Debug("codearts：拉取福利模型清单失败：%v", errBenefit)
 		benefitModels = nil
 	}
-
-	body, errFetch := fetchBuiltinCatalog(ctx, cred)
-	return modelsFromCatalog(body, errFetch, benefitModels), nil
+	return modelsFromCatalog(body, errFetch, benefitModels)
 }
 
 // fetchBuiltinCatalog 拉内置目录的原始响应体。
@@ -278,33 +277,20 @@ func fetchBuiltinCatalog(ctx context.Context, cred *Credential) ([]byte, error) 
 	return io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 }
 
-// modelsFromCatalog 把目录响应落成模型清单：网络失败、非 200、解析失败、
-// 空清单都回落落盘快照，但仍并入福利通道模型。
-func modelsFromCatalog(body []byte, errFetch error, benefit []Model) []Model {
-	fallback := func() []Model {
-		// 凭证/权限类失败必须原样上报（返回空清单让宿主淘汰凭证），
-		// 只有瞬时故障才拿落盘快照顶。
-		if errFetch != nil && core.IsDefinitiveFailure(errFetch) {
-			return nil
-		}
-		return mergeBenefitModels(cachedModels(), benefit)
-	}
+// modelsFromCatalog converts only the current upstream response; it never
+// substitutes a previous snapshot for a failed or empty response.
+func modelsFromCatalog(body []byte, errFetch error, benefit []Model) ([]Model, error) {
 	if errFetch != nil {
-		logger.Debug("codearts：拉取内置模型目录失败：%v", errFetch)
-		return fallback()
+		return nil, errFetch
 	}
 	models, errParse := parseBuiltinModels(body)
 	if errParse != nil {
-		logger.Debug("codearts：解析内置模型目录失败：%v", errParse)
-		return fallback()
+		return nil, errParse
 	}
 	if len(models) == 0 {
-		return fallback()
+		return nil, fmt.Errorf("upstream CodeArts model catalog is empty")
 	}
-	merged := mergeBenefitModels(models, benefit)
-	// 成功的一轮落盘，供下一轮上游抖动时兜底。
-	catalog.Save(catalogVendor, merged)
-	return merged
+	return mergeBenefitModels(models, benefit), nil
 }
 
 // mergeBenefitModels 把福利通道模型并进清单，已存在的 ID 不重复添加。

@@ -41,7 +41,9 @@ const (
 	// scheduler.pick.cancel (capabilities.scheduler_pick_cancel), attaches
 	// host_callback_id to scheduler.pick requests, and exposes host.context.done
 	// and host.context.wait host callbacks for observing request cancellation.
-	SchemaVersion uint32 = 11
+	// Version 12 adds plugin compaction takeover and includes Alt on model.route requests.
+	// Version 13 lets response and stream-chunk interceptors opt out of request bodies.
+	SchemaVersion uint32 = 13
 	// SchemaVersionStreamChunkOmitRequestBody is the first schema version that omits
 	// request bodies on payload stream-chunk interceptor calls.
 	SchemaVersionStreamChunkOmitRequestBody uint32 = 3
@@ -72,6 +74,15 @@ const (
 	// SchemaVersionSchedulerPickCancel is the first schema version where a scheduler
 	// plugin may opt into scheduler.pick.cancel push notifications.
 	SchemaVersionSchedulerPickCancel uint32 = 11
+	// SchemaVersionCompaction is the first schema version that supports plugin
+	// compaction summary takeover, sealing, and replay expansion.
+	SchemaVersionCompaction uint32 = 12
+	// SchemaVersionResponseInterceptorOmitRequestBodies is the first schema version where
+	// response interceptors may opt out of receiving OriginalRequest and RequestBody.
+	SchemaVersionResponseInterceptorOmitRequestBodies uint32 = 13
+	// SchemaVersionStreamChunkHeaderInitOmitRequestBodies is the first schema version where
+	// stream chunk interceptors may opt out of receiving request bodies on header init.
+	SchemaVersionStreamChunkHeaderInitOmitRequestBodies uint32 = 13
 )
 
 const (
@@ -123,6 +134,10 @@ const (
 	MethodResponseInterceptStreamChunk = "response.intercept_stream_chunk"
 
 	MethodWebSocketResponseEvent = "websocket.response_event"
+
+	MethodCompactionCompact = "compaction.compact"
+	MethodCompactionSeal    = "compaction.seal"
+	MethodCompactionExpand  = "compaction.expand"
 
 	MethodThinkingIdentifier = "thinking.identifier"
 	MethodThinkingApply      = "thinking.apply"

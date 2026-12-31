@@ -123,10 +123,8 @@ func (v *adapter) Match(fileName, provider string, raw map[string]any) bool {
 
 // StaticModels 返回模型清单。
 //
-// 福利通道的模型是按凭证下发的（FetchBenefitModels 需要 AK/SK 签名），所以这里
-// 和 ModelsForAuth 一样借一个可用凭证探测：两条路径同源，控制台缓存才不会出现
-// 「刷新模型目录后少 5 个模型」（issue #58）。没有可用凭证时退回内置目录——
-// model.static 可能先于凭证加载被调用，报错会让宿主把整家供应商当成探测失败。
+// 福利通道模型按凭证下发，因此这里和 ModelsForAuth 一样借一个可用凭证探测；
+// 没有凭证时明确报错，不用旧目录或本地清单替代上游结果。
 func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
 	probe, _ := core.ProbeNativeCredential(v.Env, v.ID(), func(c *core.Credential) (*Credential, bool) {
 		native, okNative := c.Native.(*Credential)
@@ -139,9 +137,18 @@ func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, erro
 	return v.modelsToPluginAPI(models), nil
 }
 
+// RefreshModels implements core.ModelRefresher; every refresh probes the
+// upstream catalog with the current account credential.
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	return v.StaticModels(ctx)
+}
+
 // ModelsForAuth 返回该凭证可用的模型。
 func (v *adapter) ModelsForAuth(ctx context.Context, cred *core.Credential) ([]pluginapi.ModelInfo, error) {
-	native, _ := v.Native(cred)
+	native, errNative := v.Native(cred)
+	if errNative != nil {
+		return nil, errNative
+	}
 	models, errModels := v.fetchModels(ctx, native)
 	if errModels != nil {
 		return nil, errModels

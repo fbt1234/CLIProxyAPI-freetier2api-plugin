@@ -93,6 +93,35 @@ func TestNextWakeMinutesEmptyFallsBackToHour(t *testing.T) {
 	}
 }
 
+func TestNextWakeMinutesUsesLocalClockAcrossDST(t *testing.T) {
+	location, errLocation := time.LoadLocation("America/New_York")
+	if errLocation != nil {
+		t.Skipf("timezone data unavailable: %v", errLocation)
+	}
+
+	t.Run("after spring-forward", func(t *testing.T) {
+		now := time.Date(2026, time.March, 8, 1, 0, 0, 0, location)
+		_, next := NextWakeMinutes(now, map[string][]int{"checkin": {4 * 60}})
+		if next.Hour() != 4 || next.Minute() != 0 || next.Day() != 8 {
+			t.Fatalf("next = %s, want 2026-03-08 04:00 local", next.In(location))
+		}
+	})
+
+	t.Run("scheduled minute skipped by spring-forward", func(t *testing.T) {
+		now := time.Date(2026, time.March, 8, 1, 0, 0, 0, location)
+		kinds, next := NextWakeMinutes(now, map[string][]int{
+			"checkin":   {2*60 + 30},
+			"keepalive": {3 * 60},
+		})
+		if next.Hour() != 3 || next.Minute() != 0 || next.Day() != 8 {
+			t.Fatalf("next = %s, want first valid local minute 2026-03-08 03:00", next.In(location))
+		}
+		if len(kinds) != 2 || kinds[0] != "checkin" || kinds[1] != "keepalive" {
+			t.Fatalf("tasks scheduled for the same instant = %#v, want both checkin and keepalive", kinds)
+		}
+	})
+}
+
 // TestNextWakeLegacyWrapperMatchesMinutes 验证整点入参的旧入口与分钟实现等价：
 // 存量调用点仍传小时，换算不能有偏差。
 func TestNextWakeLegacyWrapperMatchesMinutes(t *testing.T) {

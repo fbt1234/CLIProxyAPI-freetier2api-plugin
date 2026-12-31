@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"freetier2api-plugin/cpasdk/pluginapi"
-	"freetier2api-plugin/internal/catalog"
 	"freetier2api-plugin/internal/core"
 	"freetier2api-plugin/internal/hostbridge"
 	"freetier2api-plugin/internal/logger"
@@ -95,15 +94,15 @@ func (v *adapter) Match(fileName, provider string, raw map[string]any) bool {
 func (v *adapter) StaticModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
 	models, errModels := FetchModels(ctx, v.baseURL)
 	if errModels != nil {
-		// 探测失败退回上次成功落盘的快照；凭证失效/限权这类确定结论必须
-		// 原样返回空清单，让宿主淘汰坏凭证。没有快照也返回空，不编造模型。
-		logger.Debug("cline：拉取模型列表失败：%v", errModels)
-		models = nil
-		if !core.IsDefinitiveFailure(errModels) {
-			catalog.Load(catalogVendor, &models)
-		}
+		return nil, errModels
 	}
 	return v.modelsToPluginAPI(models), nil
+}
+
+// RefreshModels implements core.ModelRefresher. The Cline catalog endpoint is
+// fetched directly and has no local fallback.
+func (v *adapter) RefreshModels(ctx context.Context) ([]pluginapi.ModelInfo, error) {
+	return v.StaticModels(ctx)
 }
 
 // modelsToPluginAPI 把上游模型条目转成宿主契约类型。

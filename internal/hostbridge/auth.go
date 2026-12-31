@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"freetier2api-plugin/cpasdk/pluginabi"
 	"freetier2api-plugin/cpasdk/pluginapi"
@@ -382,35 +383,56 @@ func AuthJSON(ctx context.Context, callbackID, authIndex string) ([]byte, bool) 
 	return raw, ok
 }
 
-// activeVendorSet 返回当前拥有至少一个可用凭证的供应商 ID 集合。
+// ActiveVendorSet 返回当前拥有至少一个可用凭证的供应商 ID 集合。
 //
 // 用于模型列表过滤：如果某个供应商未添加 auth/key，模型列表既不去上游获取，
-// 也不在列表里展示该供应商的模型。
+// 也不在列表里展示该供应商的模型。账号凭证彼此独立，读取时限 6 路并发，
+// 避免账号数增加后逐个等待宿主 RPC。
 func ActiveVendorSet(ctx context.Context, callbackID string, registry *core.Registry) map[string]bool {
 	entries, errList := ListAuths(ctx, callbackID, registry)
 	if errList != nil {
 		logger.Debug("activeVendorSet：读取宿主授权列表失败：%v", errList)
 		return map[string]bool{}
 	}
+	const concurrency = 6
+	vendorIDs := make([]string, len(entries))
+	workers := min(concurrency, len(entries))
+	jobs := make(chan int, workers)
+	var waitGroup sync.WaitGroup
+	for range workers {
+		waitGroup.Add(1)
+		go func() {
+			defer waitGroup.Done()
+			for index := range jobs {
+				entry := entries[index]
+				if !entry.Usable() {
+					continue
+				}
+				raw, _, okRaw := AuthJSONAndPath(ctx, callbackID, entry.AuthIndex)
+				if !okRaw && entry.Path != "" {
+					if r, err := os.ReadFile(entry.Path); err == nil && len(r) > 0 {
+						raw = r
+						okRaw = true
+					}
+				}
+				if !okRaw || len(raw) == 0 {
+					continue
+				}
+				if credential, okParse := registry.ParseCredential(raw, entry.Name, nil); okParse {
+					vendorIDs[index] = credential.VendorIDValue()
+				}
+			}
+		}()
+	}
+	for index := range entries {
+		jobs <- index
+	}
+	close(jobs)
+	waitGroup.Wait()
 	active := make(map[string]bool)
-	for _, entry := range entries {
-		if !entry.Usable() {
-			continue
-		}
-		raw, _, okRaw := AuthJSONAndPath(ctx, callbackID, entry.AuthIndex)
-		if !okRaw && entry.Path != "" {
-			if r, err := os.ReadFile(entry.Path); err == nil && len(r) > 0 {
-				raw = r
-				okRaw = true
-			}
-		}
-		if !okRaw || len(raw) == 0 {
-			continue
-		}
-		if credential, okParse := registry.ParseCredential(raw, entry.Name, nil); okParse {
-			if id := credential.VendorIDValue(); id != "" {
-				active[id] = true
-			}
+	for _, id := range vendorIDs {
+		if id != "" {
+			active[id] = true
 		}
 	}
 	return active

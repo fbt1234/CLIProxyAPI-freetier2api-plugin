@@ -2,6 +2,7 @@
 package pluginapi
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -163,10 +164,19 @@ type Capabilities struct {
 	RequestLifecyclePlugin RequestLifecyclePlugin
 	// ResponseInterceptor rewrites successful non-streaming HTTP responses (execution, count_tokens, and model-directory responses) before downstream delivery.
 	ResponseInterceptor ResponseInterceptor
+	// ResponseInterceptorOmitRequestBodies opts out of receiving OriginalRequest and
+	// RequestBody in ResponseInterceptor.InterceptResponse. It is honored only on
+	// schema version 13+.
+	ResponseInterceptorOmitRequestBodies bool
 	// StreamChunkInterceptor rewrites successful HTTP stream chunks before downstream delivery.
 	StreamChunkInterceptor StreamChunkInterceptor
+	// StreamChunkOmitRequestBodiesOnHeaderInit opts out of receiving request bodies
+	// on StreamChunkHeaderInitIndex calls. It is honored only on schema version 13+.
+	StreamChunkOmitRequestBodiesOnHeaderInit bool
 	// WebSocketResponseObserver receives upstream WebSocket response events during execution.
 	WebSocketResponseObserver WebSocketResponseObserver
+	// CompactionProvider optionally takes over local Responses compaction.
+	CompactionProvider CompactionProvider
 	// ThinkingApplier applies validated thinking configuration to provider payloads.
 	ThinkingApplier ThinkingApplier
 	// UsagePlugin receives completed usage records.
@@ -232,7 +242,12 @@ type ModelInfo struct {
 	Thinking *ThinkingSupport
 	// UserDefined reports whether the model was provided by user configuration.
 	UserDefined bool
+	// SupportsDecisions declares that the executor accepts openai-decisions requests for this model.
+	SupportsDecisions bool `json:"supports_decisions,omitempty"`
 }
+
+// GetSupportsDecisions lets hosts discover the declaration across SDK versions.
+func (m ModelInfo) GetSupportsDecisions() bool { return m.SupportsDecisions }
 
 // ThinkingSupport describes supported reasoning budget controls.
 type ThinkingSupport struct {
@@ -661,6 +676,12 @@ type SchedulerPickResponse struct {
 	RejectReason string
 	// RejectCode is an optional machine-readable error code for the rejection (defaults to "auth_unavailable").
 	RejectCode string
+	// RejectHTTPStatus optionally sets the HTTP status code for an explicit rejection.
+	RejectHTTPStatus int
+	// RejectRetryAfterSeconds optionally sets a Retry-After delay in seconds.
+	RejectRetryAfterSeconds int
+	// RejectBody optionally carries a structured JSON error object.
+	RejectBody json.RawMessage
 	// ExcludeCandidates optionally lists auth IDs to exclude for the current selection pass
 	// when the scheduler declines handling (Handled: false) or delegates to a built-in scheduler.
 	ExcludeCandidates []string
@@ -669,20 +690,26 @@ type SchedulerPickResponse struct {
 // UnmarshalJSON supports both Go struct field names and snake_case field names.
 func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	type rawResponse struct {
-		AuthID               *string         `json:"AuthID"`
-		AltAuthID            *string         `json:"auth_id"`
-		DelegateBuiltin      *string         `json:"DelegateBuiltin"`
-		AltDelegate          *string         `json:"delegate_builtin"`
-		Handled              *bool           `json:"Handled"`
-		AltHandled           *bool           `json:"handled"`
-		Reject               *bool           `json:"Reject"`
-		AltReject            *bool           `json:"reject"`
-		RejectReason         *string         `json:"RejectReason"`
-		AltRejectReason      *string         `json:"reject_reason"`
-		RejectCode           *string         `json:"RejectCode"`
-		AltRejectCode        *string         `json:"reject_code"`
-		ExcludeCandidates    json.RawMessage `json:"ExcludeCandidates"`
-		AltExcludeCandidates json.RawMessage `json:"exclude_candidates"`
+		AuthID                     *string         `json:"AuthID"`
+		AltAuthID                  *string         `json:"auth_id"`
+		DelegateBuiltin            *string         `json:"DelegateBuiltin"`
+		AltDelegate                *string         `json:"delegate_builtin"`
+		Handled                    *bool           `json:"Handled"`
+		AltHandled                 *bool           `json:"handled"`
+		Reject                     *bool           `json:"Reject"`
+		AltReject                  *bool           `json:"reject"`
+		RejectReason               *string         `json:"RejectReason"`
+		AltRejectReason            *string         `json:"reject_reason"`
+		RejectCode                 *string         `json:"RejectCode"`
+		AltRejectCode              *string         `json:"reject_code"`
+		RejectHTTPStatus           *int            `json:"RejectHTTPStatus"`
+		AltRejectHTTPStatus        *int            `json:"reject_http_status"`
+		RejectRetryAfterSeconds    *int            `json:"RejectRetryAfterSeconds"`
+		AltRejectRetryAfterSeconds *int            `json:"reject_retry_after_seconds"`
+		RejectBody                 json.RawMessage `json:"RejectBody"`
+		AltRejectBody              json.RawMessage `json:"reject_body"`
+		ExcludeCandidates          json.RawMessage `json:"ExcludeCandidates"`
+		AltExcludeCandidates       json.RawMessage `json:"exclude_candidates"`
 	}
 	var raw rawResponse
 	if errUnmarshal := json.Unmarshal(data, &raw); errUnmarshal != nil {
@@ -718,6 +745,21 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 	} else if raw.AltRejectCode != nil {
 		r.RejectCode = *raw.AltRejectCode
 	}
+	if raw.RejectHTTPStatus != nil {
+		r.RejectHTTPStatus = *raw.RejectHTTPStatus
+	} else if raw.AltRejectHTTPStatus != nil {
+		r.RejectHTTPStatus = *raw.AltRejectHTTPStatus
+	}
+	if raw.RejectRetryAfterSeconds != nil {
+		r.RejectRetryAfterSeconds = *raw.RejectRetryAfterSeconds
+	} else if raw.AltRejectRetryAfterSeconds != nil {
+		r.RejectRetryAfterSeconds = *raw.AltRejectRetryAfterSeconds
+	}
+	if len(raw.RejectBody) > 0 {
+		r.RejectBody = normalizeRejectBodyJSON(raw.RejectBody)
+	} else if len(raw.AltRejectBody) > 0 {
+		r.RejectBody = normalizeRejectBodyJSON(raw.AltRejectBody)
+	}
 	if len(raw.ExcludeCandidates) > 0 {
 		excluded, errExclude := parseExcludeCandidatesJSON(raw.ExcludeCandidates)
 		if errExclude != nil {
@@ -732,6 +774,22 @@ func (r *SchedulerPickResponse) UnmarshalJSON(data []byte) error {
 		r.ExcludeCandidates = excluded
 	}
 	return nil
+}
+
+func normalizeRejectBodyJSON(raw []byte) json.RawMessage {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || !json.Valid(trimmed) {
+		return nil
+	}
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &object); err != nil || object == nil {
+		return nil
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, trimmed); err != nil {
+		return nil
+	}
+	return json.RawMessage(compact.Bytes())
 }
 
 func parseExcludeCandidatesJSON(raw []byte) ([]string, error) {
@@ -896,6 +954,8 @@ type ModelRouteRequest struct {
 	RequestedModel string
 	// Stream reports whether the request expects streaming output.
 	Stream bool
+	// Alt carries an alternate route or mode suffix when present.
+	Alt string
 	// Headers contains inbound request headers.
 	Headers http.Header
 	// Query contains inbound query parameters.
@@ -1384,6 +1444,46 @@ type UsageAttribution struct {
 	Source string `json:"source,omitempty"`
 }
 
+// UsageMeasurement reports an optional upstream-metered usage value alongside token accounting.
+type UsageMeasurement struct {
+	// Name identifies the measurement; the host namespaces it with the plugin ID.
+	Name string `json:"name"`
+	// Value is finite and may be fractional; a pointer distinguishes zero from absent.
+	Value *float64 `json:"value"`
+	// Unit optionally describes the measurement (for example, credits or seconds).
+	Unit string `json:"unit,omitempty"`
+}
+
+// Clone returns a deep copy of the measurement.
+func (m UsageMeasurement) Clone() UsageMeasurement {
+	if m.Value != nil {
+		value := *m.Value
+		m.Value = &value
+	}
+	return m
+}
+
+// CloneUsageMeasurements returns a deep copy of a measurement slice.
+func CloneUsageMeasurements(items []UsageMeasurement) []UsageMeasurement {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]UsageMeasurement, len(items))
+	for i := range items {
+		out[i] = items[i].Clone()
+	}
+	return out
+}
+
+// UsageMeasurementsPtr returns a pointer to a cloned non-empty slice, or nil when empty.
+func UsageMeasurementsPtr(items []UsageMeasurement) *[]UsageMeasurement {
+	cloned := CloneUsageMeasurements(items)
+	if len(cloned) == 0 {
+		return nil
+	}
+	return &cloned
+}
+
 // ExecutorResponse returns a non-streaming executor result.
 type ExecutorResponse struct {
 	// Payload contains the raw response body.
@@ -1394,6 +1494,8 @@ type ExecutorResponse struct {
 	Metadata map[string]any
 	// Attribution reports optional upstream credential identity for usage tracking.
 	Attribution *UsageAttribution `json:"attribution,omitempty"`
+	// UsageMeasurements reports optional upstream-metered usage values.
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 // ExecutorStreamResponse returns a streaming executor result.
@@ -1404,6 +1506,8 @@ type ExecutorStreamResponse struct {
 	Chunks <-chan ExecutorStreamChunk
 	// Attribution reports optional upstream credential identity for usage tracking.
 	Attribution *UsageAttribution `json:"attribution,omitempty"`
+	// UsageMeasurements reports optional upstream-metered usage values known when the stream starts.
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 // ExecutorStreamChunk carries one streaming payload chunk or an error.
@@ -1412,6 +1516,8 @@ type ExecutorStreamChunk struct {
 	Payload []byte
 	// Err reports a stream error associated with this chunk.
 	Err error
+	// UsageMeasurements reports optional upstream-metered usage values observed with this chunk.
+	UsageMeasurements []UsageMeasurement `json:"usage_measurements,omitempty"`
 }
 
 // RequestTranslator converts canonical request payloads to another format.
@@ -1635,10 +1741,12 @@ type ResponseInterceptRequest struct {
 	Stream          bool
 	RequestHeaders  http.Header
 	ResponseHeaders http.Header
+	// OriginalRequest may be nil on schema v13+ when request-body omission is declared.
 	OriginalRequest []byte
-	RequestBody     []byte
-	Body            []byte
-	StatusCode      int
+	// RequestBody may be nil on schema v13+ when request-body omission is declared.
+	RequestBody []byte
+	Body        []byte
+	StatusCode  int
 	// Metadata is a best-effort cloned context snapshot. Treat it as read-only, JSON-like,
 	// and an open map: plugins must ignore keys they do not recognize, and the host may add
 	// keys in any release without a schema bump.
@@ -1664,7 +1772,8 @@ type StreamChunkInterceptRequest struct {
 	RequestHeaders  http.Header
 	ResponseHeaders http.Header
 	// OriginalRequest contains the raw client request body.
-	// Always populated on header-init (ChunkIndex == StreamChunkHeaderInitIndex), as a fresh clone.
+	// On header-init (ChunkIndex == StreamChunkHeaderInitIndex), omitted only when the schema
+	// v13+ request-body omission capability is declared; otherwise a fresh clone is populated.
 	// On payload chunks (ChunkIndex >= 0):
 	//   - schema_version >= 3: omitted (nil); cache from header-init or request intercept hooks
 	//   - schema_version < 3: populated as a fresh clone each call (legacy compatibility)
@@ -2044,6 +2153,16 @@ type UsageDetail struct {
 	ImageOutputTokens *int64
 	// AudioOutputTokens is the optional audio output token count.
 	AudioOutputTokens *int64
+	// Measurements holds optional upstream-metered usage values.
+	// A slice pointer keeps UsageDetail comparable.
+	Measurements *[]UsageMeasurement `json:"measurements,omitempty"`
+}
+
+func (d UsageDetail) MeasurementSlice() []UsageMeasurement {
+	if d.Measurements == nil {
+		return nil
+	}
+	return CloneUsageMeasurements(*d.Measurements)
 }
 
 // QuotaProvider surfaces credential quota, balance, and billing information for management clients.
@@ -2258,4 +2377,106 @@ type QuotaResetRequest struct {
 type QuotaResetResponse struct {
 	Success bool   `json:"success"`
 	Message string `json:"message,omitempty"`
+}
+
+// CompactionProvider optionally takes over Responses compaction and replay capsule handling.
+type CompactionProvider interface {
+	Compact(context.Context, CompactionRequest) (CompactionResponse, error)
+	SealCompaction(context.Context, CompactionSealRequest) (CompactionSealResponse, error)
+	ExpandCompaction(context.Context, CompactionExpandRequest) (CompactionExpandResponse, error)
+}
+
+// CompactionUsage carries token usage counters reported for a compaction summary.
+type CompactionUsage struct {
+	InputTokens     int `json:"input_tokens,omitempty"`
+	OutputTokens    int `json:"output_tokens,omitempty"`
+	TotalTokens     int `json:"total_tokens,omitempty"`
+	CachedTokens    int `json:"cached_tokens,omitempty"`
+	ReasoningTokens int `json:"reasoning_tokens,omitempty"`
+}
+
+// CompactionRequest describes a local Responses compaction turn.
+type CompactionRequest struct {
+	Plugin               Metadata       `json:"plugin,omitempty"`
+	PluginID             string         `json:"plugin_id,omitempty"`
+	RequestID            string         `json:"request_id,omitempty"`
+	TraceID              string         `json:"trace_id,omitempty"`
+	Provider             string         `json:"provider,omitempty"`
+	Model                string         `json:"model,omitempty"`
+	BaseModel            string         `json:"base_model,omitempty"`
+	RequestedModel       string         `json:"requested_model,omitempty"`
+	SourceFormat         string         `json:"source_format,omitempty"`
+	Alt                  string         `json:"alt,omitempty"`
+	Stream               bool           `json:"stream,omitempty"`
+	Headers              http.Header    `json:"headers,omitempty"`
+	Body                 []byte         `json:"body,omitempty"`
+	DefaultSummaryPrompt string         `json:"default_summary_prompt,omitempty"`
+	CallerScope          string         `json:"caller_scope,omitempty"`
+	Metadata             map[string]any `json:"metadata,omitempty"`
+}
+
+// CompactionResponse returns the result of a plugin compaction decision.
+type CompactionResponse struct {
+	Handled          bool             `json:"handled"`
+	SummaryPrompt    string           `json:"summary_prompt,omitempty"`
+	SummaryBody      []byte           `json:"summary_body,omitempty"`
+	Summary          string           `json:"summary,omitempty"`
+	EncryptedContent string           `json:"encrypted_content,omitempty"`
+	ItemID           string           `json:"item_id,omitempty"`
+	ResponseID       string           `json:"response_id,omitempty"`
+	Headers          http.Header      `json:"headers,omitempty"`
+	Usage            *CompactionUsage `json:"usage,omitempty"`
+	Reject           bool             `json:"reject,omitempty"`
+	RejectStatusCode int              `json:"reject_status_code,omitempty"`
+	RejectMessage    string           `json:"reject_message,omitempty"`
+}
+
+// CompactionSealRequest asks a plugin to seal summary text into an opaque capsule.
+type CompactionSealRequest struct {
+	Plugin         Metadata       `json:"plugin,omitempty"`
+	PluginID       string         `json:"plugin_id,omitempty"`
+	RequestID      string         `json:"request_id,omitempty"`
+	TraceID        string         `json:"trace_id,omitempty"`
+	Provider       string         `json:"provider,omitempty"`
+	Model          string         `json:"model,omitempty"`
+	BaseModel      string         `json:"base_model,omitempty"`
+	RequestedModel string         `json:"requested_model,omitempty"`
+	Summary        string         `json:"summary"`
+	CallerScope    string         `json:"caller_scope,omitempty"`
+	Metadata       map[string]any `json:"metadata,omitempty"`
+}
+
+// CompactionSealResponse returns the plugin-sealed capsule.
+type CompactionSealResponse struct {
+	Handled          bool   `json:"handled"`
+	EncryptedContent string `json:"encrypted_content,omitempty"`
+	ItemID           string `json:"item_id,omitempty"`
+	ResponseID       string `json:"response_id,omitempty"`
+}
+
+// CompactionExpandRequest asks a plugin to expand a custom replayed compaction item.
+type CompactionExpandRequest struct {
+	Plugin           Metadata       `json:"plugin,omitempty"`
+	PluginID         string         `json:"plugin_id,omitempty"`
+	RequestID        string         `json:"request_id,omitempty"`
+	TraceID          string         `json:"trace_id,omitempty"`
+	Provider         string         `json:"provider,omitempty"`
+	Model            string         `json:"model,omitempty"`
+	BaseModel        string         `json:"base_model,omitempty"`
+	RequestedModel   string         `json:"requested_model,omitempty"`
+	ItemID           string         `json:"item_id,omitempty"`
+	EncryptedContent string         `json:"encrypted_content,omitempty"`
+	RawItem          []byte         `json:"raw_item,omitempty"`
+	CallerScope      string         `json:"caller_scope,omitempty"`
+	Metadata         map[string]any `json:"metadata,omitempty"`
+}
+
+// CompactionExpandResponse returns expanded replay content.
+type CompactionExpandResponse struct {
+	Handled          bool              `json:"handled"`
+	Summary          string            `json:"summary,omitempty"`
+	ReplacementItems []json.RawMessage `json:"replacement_items,omitempty"`
+	Reject           bool              `json:"reject,omitempty"`
+	RejectStatusCode int               `json:"reject_status_code,omitempty"`
+	RejectMessage    string            `json:"reject_message,omitempty"`
 }
